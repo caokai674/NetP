@@ -363,7 +363,7 @@ struct flow_ctx {
 
 ---
 
-### P10: Per-CPU Map 更新用错 CPU 数 (高危)
+### P10: Per-CPU Map 更新用错 CPU 数 (高危) $S
 
 **问题位置**: `src/cpp/main.cpp` budget_manager_loop()
 

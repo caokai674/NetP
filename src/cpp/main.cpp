@@ -1084,12 +1084,29 @@ void print_stats() {
 void budget_manager_loop() {
     std::cout << "[Budget] 🛡️ 三层防线配额管理器已启动 (竞态修复版)" << std::endl;
 
-    // 获取 CPU 核心数 (用于计算 Per-CPU 配额)
-    int num_cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    if (num_cpus <= 0) num_cpus = 1;
+    // ========================================================================
+    // 【BUG修复】使用 libbpf_num_possible_cpus() 而非 _SC_NPROCESSORS_ONLN
+    //
+    // 原因：BPF_MAP_TYPE_PERCPU_ARRAY 的 value buffer 大小要求是
+    //       value_size * num_possible_cpus，而非 online CPUs
+    //       两者在 CPU hotplug/cgroup/offline 场景下可能不相等
+    // ========================================================================
+    int num_cpus = libbpf_num_possible_cpus();
+    if (num_cpus < 0) {
+        std::cerr << "[Budget] ❌ 获取 possible CPUs 失败: "
+                  << strerror(-num_cpus) << std::endl;
+        return;
+    }
+    if (num_cpus == 0) num_cpus = 1;  // 防御性编程
+
+    // 预分配 Per-CPU buffer，避免循环内反复分配内存
+    std::vector<uint64_t> percpu_values(num_cpus);
+
+    std::cout << "[Budget] ✓ Per-CPU 配额初始化完成 (possible CPUs: " << num_cpus << ")" << std::endl;
 
     // 熔断恢复时间戳
     uint64_t fuse_recover_ts = 0;
+    uint64_t update_fail_count = 0;  // 跟踪更新失败次数
 
     while (running) {
         std::this_thread::sleep_for(std::chrono::milliseconds(BUDGET_RESET_INTERVAL_MS));
@@ -1171,11 +1188,23 @@ void budget_manager_loop() {
         // 实际生产环境应该基于 BBR pacing_rate 动态计算
         uint64_t budget_per_cpu = 10 * 1024;  // 10KB per CPU per 100ms
 
-        // Per-CPU Map 需要提供一个数组 (每个 CPU 一个值)
-        // libbpf 会自动处理 PERCPU_ARRAY 的读写
-        // 创建一个包含所有 CPU 值的数组
-        std::vector<uint64_t> values(num_cpus, budget_per_cpu);
-        bpf_map_update_elem(clone_budget_percpu_fd, &key, values.data(), BPF_ANY);
+        // 使用预分配的 buffer，填充所有 CPU 的配额值
+        std::fill(percpu_values.begin(), percpu_values.end(), budget_per_cpu);
+
+        // 【BUG修复】检查 bpf_map_update_elem 返回值
+        int ret = bpf_map_update_elem(clone_budget_percpu_fd, &key, percpu_values.data(), BPF_ANY);
+        if (ret < 0) {
+            // 限速报错，避免日志洪水
+            if (++update_fail_count <= 3 || update_fail_count % 100 == 0) {
+                std::cerr << "[Budget] ⚠️ Per-CPU 配额更新失败 (第 "
+                          << update_fail_count << " 次): "
+                          << strerror(-ret) << std::endl;
+            }
+        } else if (update_fail_count > 0) {
+            // 从失败恢复
+            std::cout << "[Budget] ✓ Per-CPU 配额更新恢复正常" << std::endl;
+            update_fail_count = 0;
+        }
 
         // ====================================================================
         // 6. 【竞态修复】只更新 budget_config_map，不触碰 budget_status_map
