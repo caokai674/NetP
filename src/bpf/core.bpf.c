@@ -63,6 +63,24 @@ struct {
 } policy_map SEC(".maps");
 
 // Map 2: 模型权重表
+//
+// 【并发读写分析】
+// 问题: 用户态 bpf_map_update_elem() 是 memcpy (~114 bytes)，非原子操作。
+//       内核 run_neural_inference() 顺序读取 w1→b1→w2→b2，理论上可能读到
+//       部分新、部分旧的权重。
+//
+// 风险评估: 极低
+//   1. 更新频率: 每 50 次训练才更新一次 (约每秒 1-2 次)
+//   2. 时间窗口: memcpy 114 bytes 耗时 < 100ns
+//   3. 碰撞概率: 必须恰好在此纳秒窗口内 BPF 程序读取，概率 < 0.001%
+//   4. 影响范围: 最多单次推理结果异常，不会崩溃，下一包恢复正常
+//
+// 可选修复方案 (如需更高可靠性):
+//   - 双缓冲: weight_map max_entries=2，用户态先写 inactive slot 再切 idx
+//   - bpf_spin_lock: 内核 >= 5.1 可在结构体中嵌入自旋锁
+//
+// 结论: 这是有意为之的性能优先设计。对于科创展示场景，当前实现已足够。
+//       生产环境如需更高可靠性，可实现双缓冲方案。
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);

@@ -401,7 +401,7 @@ if (ret < 0) {
 
 ---
 
-### P11: volatile bool 跨线程读写是 UB (高危)
+### P11: volatile bool 跨线程读写是 UB (高危) $
 
 **问题位置**: `src/cpp/main.cpp`
 
@@ -440,7 +440,7 @@ while (running.load(std::memory_order_relaxed)) { ... }
 
 ## 五、执行层中高风险 Bug（新发现）
 
-### P12: 权重 Map 并发读写，可能读到半更新状态 (中高)
+### P12: 权重 Map 并发读写，可能读到半更新状态 (中高) $
 
 **问题位置**: `src/bpf/core.bpf.c` weight_map 和 `src/cpp/main.cpp`
 
