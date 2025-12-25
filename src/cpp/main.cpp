@@ -159,7 +159,7 @@ static int budget_status_map_fd = -1; // 预算状态 Map FD (内核态写 -> �
 // V-Max+特性: 三层防线相关
 // ============================================================================
 static int clone_budget_percpu_fd = -1;  // Per-CPU 克隆配额 Map FD
-static std::atomic<uint32_t> global_retrans_count{0};  // 全局重传计数
+static std::atomic<uint64_t> global_retrans_count{0};  // 全局重传计数 (u64 与内核 stats_map 类型一致)
 static std::atomic<uint64_t> last_retrans_check_ts{0}; // 上次检查时间戳
 static std::atomic<uint64_t> gating_miss_count{0};     // 门控误判计数 (快速路径+真实丢包)
 
@@ -1082,13 +1082,13 @@ void budget_manager_loop() {
             ).count();
 
             uint64_t last_ts = last_retrans_check_ts.load();
-            uint32_t last_count = global_retrans_count.load();
+            uint64_t last_count = global_retrans_count.load();
 
             if (last_ts > 0 && now_ms > last_ts) {
                 uint64_t delta_ms = now_ms - last_ts;
-                uint32_t delta_count = (current_retrans > last_count) ?
+                uint64_t delta_count = (current_retrans > last_count) ?
                                        (current_retrans - last_count) : 0;
-                uint32_t rate = (delta_count * 1000) / delta_ms;
+                uint64_t rate = (delta_count * 1000) / delta_ms;
 
                 // Layer 3 熔断判断
                 if (rate > RETRANS_RATE_THRESHOLD && !config.clone_disabled) {
