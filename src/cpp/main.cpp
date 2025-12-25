@@ -87,6 +87,9 @@
 #include "TinyNN.h"        // 轻量级神经网络实现
                            // 提供: TinyNN类 - 用于用户态训练
 
+#include "Dashboard.h"     // 仪表盘显示
+                           // 提供: Dashboard类 - 类似htop的周期性刷新界面
+
 // ============================================================================
 // 全局变量声明
 // 使用全局变量是为了在信号处理函数中能够访问这些资源
@@ -159,6 +162,11 @@ static int clone_budget_percpu_fd = -1;  // Per-CPU 克隆配额 Map FD
 static std::atomic<uint32_t> global_retrans_count{0};  // 全局重传计数
 static std::atomic<uint64_t> last_retrans_check_ts{0}; // 上次检查时间戳
 static std::atomic<uint64_t> gating_miss_count{0};     // 门控误判计数 (快速路径+真实丢包)
+
+// ============================================================================
+// Dashboard 仪表盘 (V-Max+ 新增)
+// ============================================================================
+static Dashboard* g_dashboard = nullptr;  // 仪表盘实例指针
 
 // ============================================================================
 // ★ 能量计数器 (Leaky Bucket) - 区分"系统性盲区"与"随机噪声"
@@ -244,7 +252,7 @@ public:
         current_it = targets.begin();
         current_it_valid = true;
         fail_count = 0;
-        std::cout << "[Probe] 🎯 锁定游戏服务器: " << ip_str << " (侧信道激活)" << std::endl;
+        // 静默操作，不输出日志
     }
 
     int get_congestion_index() const {
@@ -414,10 +422,9 @@ public:
                         if (next_it != targets.end()) {
                             current_it = next_it;
                             fail_count = 0;
-                            std::cout << "[Probe] ⚠️  目标 " << t.ip
-                                      << " 不可达，降级至: " << current_it->ip << std::endl;
+                            // 静默降级，不输出日志
                         } else {
-                            std::cerr << "[Probe] 🚨 所有探测目标失败！网络可能已断开" << std::endl;
+                            // 所有目标失败，静默处理
                             global_congestion_index = 100;
                             current_it = targets.begin();  // 重置到第一个
                         }
@@ -449,16 +456,7 @@ public:
                     int risk = (delta * 100) / DELTA_MAX_US;
                     if (risk > 100) risk = 100;
                     global_congestion_index = risk;
-
-                    if (!warmup_mode && (risk > 20 || confidence_score.load() < 70)) {
-                        std::cout << "[Probe] " << t.ip
-                                  << " TCP:" << tcp_rtt_us << "μs"
-                                  << " ICMP:" << icmp_rtt_us << "μs"
-                                  << " Base:" << t.baseline_rtt_us << "μs"
-                                  << " Δ:" << delta << "μs"
-                                  << " Risk:" << risk << "%"
-                                  << " Conf:" << confidence_score.load() << "%" << std::endl;
-                    }
+                    // 静默更新，不输出日志
                 }
             }  // 锁在这里释放
 
@@ -653,12 +651,11 @@ static void finish_warmup() {
     // 切换到低采样率
     update_sample_rate(DEFAULT_SAMPLE_RATE);
 
-    std::cout << std::endl;
-    std::cout << "╔══════════════════════════════════════════════════════════╗" << std::endl;
-    std::cout << "║  ✓ 热身完成！已训练 " << train_count << " 个样本" << std::endl;
-    std::cout << "║  → 切换到正常模式 (采样率: " << DEFAULT_SAMPLE_RATE << "%)" << std::endl;
-    std::cout << "╚══════════════════════════════════════════════════════════╝" << std::endl;
-    std::cout << std::endl;
+    // 更新 Dashboard 状态
+    if (g_dashboard) {
+        g_dashboard->warmup_mode = false;
+        g_dashboard->warmup_progress = 100;
+    }
 }
 
 // ============================================================================
@@ -751,11 +748,9 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
             // Step 3: 判断是否为系统性盲区
             if (miss_energy >= MISS_THRESHOLD) {
                 // ★ 能量超过阈值 → 判定为系统性盲区，允许 AI 学习
-                if (!warmup_mode) {
-                    std::cout << "[Gating Miss] 🚨 能量(" << miss_energy
-                              << ") >= 阈值(" << MISS_THRESHOLD
-                              << ")，判定为系统性盲区，强制 AI 介入学习！"
-                              << " (total: " << gating_miss_count << ")" << std::endl;
+                // 更新 Dashboard 计数
+                if (g_dashboard) {
+                    g_dashboard->gating_misses++;
                 }
 
                 // 消耗部分能量，避免连续训练同类噪声
@@ -765,12 +760,6 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
                 // 继续往下走，进入训练流程
             } else {
                 // 能量不足 → 视为随机噪声 (AQM/Wireless Loss)
-                if (!warmup_mode) {
-                    std::cout << "[Gating Miss] ⚡ 能量(" << miss_energy
-                              << ") < 阈值(" << MISS_THRESHOLD
-                              << ")，视为随机噪声，跳过训练"
-                              << " (total: " << gating_miss_count << ")" << std::endl;
-                }
                 return 0;  // 丢弃样本，保护模型边界
             }
         } else {
@@ -814,39 +803,17 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
     robust_normalize(input);
 
     // ------------------------------------------------------------------------
-    // 步骤2: 用户态前向预测
+    // 步骤2: 用户态前向预测 (保留用于未来扩展)
     // ------------------------------------------------------------------------
-    float prediction = nn_engine->forward(input);
+    (void)nn_engine->forward(input);
 
-    // 格式化流信息
-    char src_ip[INET_ADDRSTRLEN];
-    inet_ntop(AF_INET, &s->flow.saddr, src_ip, INET_ADDRSTRLEN);
-    const char* proto_str = (s->flow.proto == 6) ? "TCP" : "UDP";
-    const char* gt_str = (s->ground_truth == 1) ? "LOSS!" :
-                         (s->ground_truth == 0) ? "OK" : "~";  // UDP显示~
-    const char* path_str = s->is_fast_path ? "[FP]" : "";  // 快速路径标记
-
-    // 打印调试信息
-    if (warmup_mode) {
-        // 热身模式：显示进度条
-        if (train_count % 50 == 0 || train_count == 1) {
+    // 更新 Dashboard 状态 (替代逐包日志)
+    if (g_dashboard) {
+        if (warmup_mode) {
             int progress = (train_count * 100) / WARMUP_TARGET_SAMPLES;
             if (progress > 100) progress = 100;
-            std::cout << "\r[热身中] 进度: " << progress << "% ("
-                      << train_count << "/" << WARMUP_TARGET_SAMPLES << " 样本) "
-                      << "预测:" << (int)prediction << "  " << std::flush;
+            g_dashboard->warmup_progress = progress;
         }
-    } else {
-        // 正常模式：显示流信息和 Ground Truth (使用归一化值)
-        std::cout << "[" << proto_str << " " << src_ip << ":"
-                  << ntohs(s->flow.sport) << "] " << path_str
-                  << " Pos:" << std::fixed << std::setprecision(1) << input[0]
-                  << " Dev:" << input[1]
-                  << " Vel:" << input[2]
-                  << " Acc:" << input[3]
-                  << " | 预测:" << (int)prediction
-                  << " 内核:" << s->risk_score
-                  << " GT:" << gt_str << std::endl;
     }
 
     // ------------------------------------------------------------------------
@@ -861,8 +828,9 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
         target = (s->ground_truth == 1) ? 100.0f : 0.0f;
         do_train = true;
 
-        if (s->ground_truth == 1 && !warmup_mode) {
-            std::cout << "    ⚠️  检测到真实丢包！正在强化学习..." << std::endl;
+        // 更新 Dashboard 丢包计数 (替代日志输出)
+        if (s->ground_truth == 1 && g_dashboard) {
+            g_dashboard->loss_events++;
         }
     } else if (s->flow.proto == 17 && g_probe) {
         // =====================================================================
@@ -904,20 +872,14 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
 
             train_count++;
 
-            if (!warmup_mode) {
-                if (confidence < 70) {
-                    std::cout << "    ⚠️ UDP 探测置信度较低: " << confidence
-                              << "%, 降低训练权重" << std::endl;
-                } else if (target > 50) {
-                    std::cout << "    📡 UDP使用侧信道情报训练 (Risk:" << (int)target
-                              << "% Conf:" << confidence << "%)" << std::endl;
-                }
+            // 更新 Dashboard 训练计数
+            if (g_dashboard) {
+                g_dashboard->train_count = train_count;
             }
         } else {
-            // 置信度过低，跳过训练
-            if (!warmup_mode) {
-                std::cout << "    ❌ UDP 探测置信度过低: " << confidence
-                          << "%, 跳过训练" << std::endl;
+            // 置信度过低，跳过训练 - 更新 Dashboard 计数
+            if (g_dashboard) {
+                g_dashboard->low_confidence_skips++;
             }
         }
     }
@@ -953,11 +915,9 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
 
         train_count++;
 
-        // 打印缓冲区状态 (调试用，每100次训练输出一次)
-        if (train_count % 100 == 0 && !warmup_mode) {
-            std::cout << "    ReplayBuffer: " << replay_buffer.size()
-                      << " samples, " << replay_buffer.positive_size()
-                      << " loss samples" << std::endl;
+        // 更新 Dashboard 训练计数
+        if (g_dashboard) {
+            g_dashboard->train_count = train_count;
         }
     }
 
@@ -977,17 +937,9 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
         // 导出权重: 将float权重量化为int16
         nn_engine->export_weights(&w_kernel);
 
-        // 更新内核Map
-        int key = 0;                     // Map键 (数组索引)
-        if (bpf_map_update_elem(weight_map_fd, &key, &w_kernel, BPF_ANY) == 0) {
-            // BPF_ANY: 如果键存在则更新，不存在则创建
-            if (!warmup_mode) {
-                std::cout << ">>> Updated Kernel Weights (train count: "
-                          << train_count << ") <<<" << std::endl;
-            }
-        }
-        // 更新失败不会抛出异常，只是静默忽略
-        // 在下一次迭代时会再次尝试
+        // 更新内核Map (静默操作，不输出日志)
+        int key = 0;
+        bpf_map_update_elem(weight_map_fd, &key, &w_kernel, BPF_ANY);
     }
 
     // ------------------------------------------------------------------------
@@ -1093,61 +1045,35 @@ void print_stats() {
 // 竞态修复: 使用 budget_config_map (写) 和 budget_status_map (读) 分离
 // ============================================================================
 void budget_manager_loop() {
-    std::cout << "[Budget] 🛡️ 三层防线配额管理器已启动 (竞态修复版)" << std::endl;
-
-    // ========================================================================
-    // 【BUG修复】使用 libbpf_num_possible_cpus() 而非 _SC_NPROCESSORS_ONLN
-    //
-    // 原因：BPF_MAP_TYPE_PERCPU_ARRAY 的 value buffer 大小要求是
-    //       value_size * num_possible_cpus，而非 online CPUs
-    //       两者在 CPU hotplug/cgroup/offline 场景下可能不相等
-    // ========================================================================
+    // 获取 possible CPUs 数量
     int num_cpus = libbpf_num_possible_cpus();
-    if (num_cpus < 0) {
-        std::cerr << "[Budget] ❌ 获取 possible CPUs 失败: "
-                  << strerror(-num_cpus) << std::endl;
-        return;
-    }
-    if (num_cpus == 0) num_cpus = 1;  // 防御性编程
+    if (num_cpus < 0 || num_cpus == 0) num_cpus = 1;
 
-    // 预分配 Per-CPU buffer，避免循环内反复分配内存
+    // 预分配 Per-CPU buffer
     std::vector<uint64_t> percpu_values(num_cpus);
-
-    std::cout << "[Budget] ✓ Per-CPU 配额初始化完成 (possible CPUs: " << num_cpus << ")" << std::endl;
 
     // 熔断恢复时间戳
     uint64_t fuse_recover_ts = 0;
-    uint64_t update_fail_count = 0;  // 跟踪更新失败次数
 
     while (running.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(BUDGET_RESET_INTERVAL_MS));
 
-        // 【竞态修复】检查新的 Map fd
         if (budget_config_map_fd < 0 || budget_status_map_fd < 0 || clone_budget_percpu_fd < 0) {
             continue;
         }
 
         int key = 0;
 
-        // ====================================================================
-        // 1. 从 budget_status_map 读取状态 (只读，不回写)
-        // 这是内核态写入的数据，用户态只用于监控/统计
-        // ====================================================================
+        // 读取状态和配置
         struct budget_status status;
         memset(&status, 0, sizeof(status));
         bpf_map_lookup_elem(budget_status_map_fd, &key, &status);
 
-        // ====================================================================
-        // 2. 读取当前配置 (用于修改后回写)
-        // ====================================================================
         struct budget_config config;
         memset(&config, 0, sizeof(config));
         bpf_map_lookup_elem(budget_config_map_fd, &key, &config);
 
-        // ====================================================================
-        // 3. 计算重传速率 (用于熔断判断)
-        // ====================================================================
-        // 从 stats_map 读取真实丢包计数
+        // 计算重传速率
         __u32 stat_key = 6;  // STAT_REAL_LOSS
         __u64 current_retrans = 0;
         if (bpf_map_lookup_elem(stats_map_fd, &stat_key, &current_retrans) == 0) {
@@ -1159,72 +1085,44 @@ void budget_manager_loop() {
             uint32_t last_count = global_retrans_count.load();
 
             if (last_ts > 0 && now_ms > last_ts) {
-                // 计算重传速率 (次/秒)
                 uint64_t delta_ms = now_ms - last_ts;
                 uint32_t delta_count = (current_retrans > last_count) ?
                                        (current_retrans - last_count) : 0;
                 uint32_t rate = (delta_count * 1000) / delta_ms;
 
-                // ============================================================
-                // 4. Layer 3 熔断判断
-                // ============================================================
+                // Layer 3 熔断判断
                 if (rate > RETRANS_RATE_THRESHOLD && !config.clone_disabled) {
-                    // 触发熔断
                     config.clone_disabled = 1;
                     fuse_recover_ts = now_ms + (CLONE_DISABLE_DURATION_S * 1000);
-
-                    std::cout << "\n⚠️  [FUSE] 熔断触发！重传速率 " << rate
-                              << " 次/秒 > 阈值 " << RETRANS_RATE_THRESHOLD
-                              << "，禁用克隆 " << CLONE_DISABLE_DURATION_S
-                              << " 秒" << std::endl;
+                    // 更新 Dashboard 熔断状态
+                    if (g_dashboard) {
+                        g_dashboard->fuse_active = true;
+                        g_dashboard->fuse_triggers++;
+                    }
                 }
 
                 // 检查熔断恢复
                 if (config.clone_disabled && fuse_recover_ts > 0 && now_ms >= fuse_recover_ts) {
                     config.clone_disabled = 0;
                     fuse_recover_ts = 0;
-                    std::cout << "✅ [FUSE] 熔断恢复，克隆功能重新启用" << std::endl;
+                    if (g_dashboard) {
+                        g_dashboard->fuse_active = false;
+                    }
                 }
             }
 
-            // 更新检查点
             last_retrans_check_ts.store(now_ms);
             global_retrans_count.store(current_retrans);
         }
 
-        // ====================================================================
-        // 5. 重置 Per-CPU 克隆配额
-        // ====================================================================
-        // 简化方案：使用固定配额值 (每 CPU 每周期允许克隆 10KB)
-        // 实际生产环境应该基于 BBR pacing_rate 动态计算
+        // 重置 Per-CPU 克隆配额
         uint64_t budget_per_cpu = 10 * 1024;  // 10KB per CPU per 100ms
-
-        // 使用预分配的 buffer，填充所有 CPU 的配额值
         std::fill(percpu_values.begin(), percpu_values.end(), budget_per_cpu);
+        bpf_map_update_elem(clone_budget_percpu_fd, &key, percpu_values.data(), BPF_ANY);
 
-        // 【BUG修复】检查 bpf_map_update_elem 返回值
-        int ret = bpf_map_update_elem(clone_budget_percpu_fd, &key, percpu_values.data(), BPF_ANY);
-        if (ret < 0) {
-            // 限速报错，避免日志洪水
-            if (++update_fail_count <= 3 || update_fail_count % 100 == 0) {
-                std::cerr << "[Budget] ⚠️ Per-CPU 配额更新失败 (第 "
-                          << update_fail_count << " 次): "
-                          << strerror(-ret) << std::endl;
-            }
-        } else if (update_fail_count > 0) {
-            // 从失败恢复
-            std::cout << "[Budget] ✓ Per-CPU 配额更新恢复正常" << std::endl;
-            update_fail_count = 0;
-        }
-
-        // ====================================================================
-        // 6. 【竞态修复】只更新 budget_config_map，不触碰 budget_status_map
-        // 用户态只写入配置，内核态的状态数据由内核自己维护
-        // ====================================================================
+        // 更新配置
         bpf_map_update_elem(budget_config_map_fd, &key, &config, BPF_ANY);
     }
-
-    std::cout << "[Budget] 配额管理器已停止" << std::endl;
 }
 
 // ============================================================================
@@ -1258,37 +1156,27 @@ int main(int argc, char *argv[]) {
     // 注册 atexit 处理函数 (确保 exit() 调用时也能清理)
     atexit(atexit_handler);
 
-    // 打印启动横幅
-    std::cout << "================================================" << std::endl;
-    std::cout << "  NetPredictor V-Max - Elastic & Normalized    " << std::endl;
-    std::cout << "  Ratio-Norm | Adaptive-Sample | Elastic-BW    " << std::endl;
-    std::cout << "================================================" << std::endl;
-    std::cout << "Interface: " << ifname << std::endl;
-    std::cout << "Mode: TCP (White-box + BBR) | UDP (Probe-Assisted)" << std::endl;
-
-    // 打印神经网络配置信息
-    nn_engine->print_info();
+    // 打印简洁启动横幅
+    Dashboard::print_banner(ifname);
 
     // ========================================================================
     // 阶段2: 加载eBPF程序
     // ========================================================================
 
     // 步骤1: 打开eBPF对象文件
-    // bpf_object__open_file: 解析.o文件中的eBPF程序和Map定义
     struct bpf_object *obj = bpf_object__open_file("src/bpf/core.bpf.o", NULL);
     if (!obj) {
-        std::cerr << "Failed to open BPF object file" << std::endl;
-        return 1;                        // 返回非零值表示错误
+        Dashboard::print_error("Failed to open BPF object file");
+        return 1;
     }
 
     // 步骤2: 加载eBPF程序到内核
-    // bpf_object__load: 验证并加载所有程序，创建所有Map
     if (bpf_object__load(obj)) {
-        std::cerr << "Failed to load BPF object" << std::endl;
-        bpf_object__close(obj);          // 清理已打开的资源
+        Dashboard::print_error("Failed to load BPF object");
+        bpf_object__close(obj);
         return 1;
     }
-    std::cout << "BPF program loaded successfully" << std::endl;
+    Dashboard::print_init_step("BPF program loaded");
 
     // ========================================================================
     // 阶段3: 获取BPF Map文件描述符
@@ -1315,10 +1203,11 @@ int main(int argc, char *argv[]) {
     // 检查是否所有Map都找到了
     if (!policy_map || !weight_map || !rb_map || !stats_map || !clone_budget_map ||
         !probe_map || !report_map || !budget_config_map || !budget_status_map) {
-        std::cerr << "Failed to find BPF maps" << std::endl;
+        Dashboard::print_error("Failed to find BPF maps");
         bpf_object__close(obj);
         return 1;
     }
+    Dashboard::print_init_step("BPF maps initialized");
 
     // 获取文件描述符
     // bpf_map__fd: 获取Map的文件描述符，用于后续的读写操作
@@ -1353,33 +1242,21 @@ int main(int argc, char *argv[]) {
         .sample_rate = WARMUP_SAMPLE_RATE    // 采样率: 50% (热身模式)
     };
 
-    std::cout << std::endl;
-    std::cout << "╔══════════════════════════════════════════════════════════╗" << std::endl;
-    std::cout << "║  启动热身模式                                            ║" << std::endl;
-    std::cout << "║  采样率: " << WARMUP_SAMPLE_RATE << "%  目标样本: " << WARMUP_TARGET_SAMPLES << "                        ║" << std::endl;
-    std::cout << "║  请产生网络流量以加速训练...                             ║" << std::endl;
-    std::cout << "╚══════════════════════════════════════════════════════════╝" << std::endl;
-    std::cout << std::endl;
-
     // 写入策略到内核Map
-    // bpf_map_update_elem: 更新或创建Map条目
-    // BPF_ANY: 键存在则更新，不存在则创建
     if (bpf_map_update_elem(policy_map_fd, &key, &policy, BPF_ANY) != 0) {
-        std::cerr << "Failed to initialize policy" << std::endl;
+        Dashboard::print_error("Failed to initialize policy");
     }
-    std::cout << "Policy: mode=" << policy.action_mode
-              << ", threshold=" << policy.threshold_high
-              << ", ai=" << policy.enable_ai << std::endl;
+    Dashboard::print_init_step("Policy configured");
 
     // 初始化神经网络权重
     struct model_weights w_init;
-    nn_engine->export_weights(&w_init);  // 将float权重导出为int16格式
+    nn_engine->export_weights(&w_init);
 
     // 写入权重到内核Map
     if (bpf_map_update_elem(weight_map_fd, &key, &w_init, BPF_ANY) != 0) {
-        std::cerr << "Failed to initialize weights" << std::endl;
+        Dashboard::print_error("Failed to initialize weights");
     }
-    std::cout << "Initial weights uploaded to kernel" << std::endl;
+    Dashboard::print_init_step("Neural network weights uploaded");
 
     // 【P8修复】ctrl_map 初始化已删除 - smooth_risk 在 flow_ctx 中自动初始化为 0
 
@@ -1387,64 +1264,50 @@ int main(int argc, char *argv[]) {
     // 初始化探测上下文 (ProbeManager 独占)
     struct probe_ctx p_init;
     memset(&p_init, 0, sizeof(p_init));
-    if (bpf_map_update_elem(probe_map_fd, &key, &p_init, BPF_ANY) != 0) {
-        std::cerr << "Failed to initialize probe context" << std::endl;
-    }
+    bpf_map_update_elem(probe_map_fd, &key, &p_init, BPF_ANY);
 
     // 竞态修复: 初始化拆分后的 Budget Map
-    // budget_config_map: 用户态写入配置 (clone_disabled, 配额限制等)
     struct budget_config bc_init;
     memset(&bc_init, 0, sizeof(bc_init));
-    if (bpf_map_update_elem(budget_config_map_fd, &key, &bc_init, BPF_ANY) != 0) {
-        std::cerr << "Failed to initialize budget config" << std::endl;
-    }
+    bpf_map_update_elem(budget_config_map_fd, &key, &bc_init, BPF_ANY);
 
-    // budget_status_map: 内核态写入状态 (ecn_trigger_ts 等)
     struct budget_status bs_init;
     memset(&bs_init, 0, sizeof(bs_init));
-    if (bpf_map_update_elem(budget_status_map_fd, &key, &bs_init, BPF_ANY) != 0) {
-        std::cerr << "Failed to initialize budget status" << std::endl;
-    }
-    std::cout << "Budget maps initialized (config/status split)" << std::endl;
+    bpf_map_update_elem(budget_status_map_fd, &key, &bs_init, BPF_ANY);
 
-    // 初始化上报速率限制上下文 (内核 BPF 独占)
+    // 初始化上报速率限制上下文
     struct report_ctx r_init;
     memset(&r_init, 0, sizeof(r_init));
-    if (bpf_map_update_elem(report_map_fd, &key, &r_init, BPF_ANY) != 0) {
-        std::cerr << "Failed to initialize report context" << std::endl;
-    }
-    std::cout << "Split maps initialized (probe/budget/report)" << std::endl;
+    bpf_map_update_elem(report_map_fd, &key, &r_init, BPF_ANY);
+
+    Dashboard::print_init_step("Auxiliary maps initialized");
 
     // ========================================================================
     // 阶段5: 使用 libbpf TC API 挂载 eBPF 程序到网卡
-    // 【P6修复】不再使用 system("tc ...") 重复加载，而是直接挂载已加载的程序
     // ========================================================================
 
     // 步骤1: 获取 BPF 程序
     struct bpf_program *prog = bpf_object__find_program_by_name(obj, "net_predictor");
     if (!prog) {
-        std::cerr << "Failed to find BPF program 'net_predictor'" << std::endl;
+        Dashboard::print_error("Failed to find BPF program");
         bpf_object__close(obj);
         return 1;
     }
 
     int prog_fd = bpf_program__fd(prog);
     if (prog_fd < 0) {
-        std::cerr << "Failed to get program fd: " << strerror(errno) << std::endl;
+        Dashboard::print_error("Failed to get program fd");
         bpf_object__close(obj);
         return 1;
     }
-    std::cout << "BPF program fd: " << prog_fd << std::endl;
 
     // 步骤2: 获取网卡索引
     unsigned int ifindex = if_nametoindex(ifname);
     if (ifindex == 0) {
-        std::cerr << "Failed to get ifindex for " << ifname
-                  << ": " << strerror(errno) << std::endl;
+        Dashboard::print_error("Failed to get interface index");
         bpf_object__close(obj);
         return 1;
     }
-    std::cout << "Interface " << ifname << " index: " << ifindex << std::endl;
 
     // 步骤3: 初始化 TC hook 结构体
     memset(&g_tc_hook, 0, sizeof(g_tc_hook));
@@ -1453,19 +1316,13 @@ int main(int argc, char *argv[]) {
     g_tc_hook.attach_point = BPF_TC_EGRESS;
 
     // 步骤4: 创建 clsact qdisc
-    // 注意: EEXIST 表示已存在，不是错误
     int err = bpf_tc_hook_create(&g_tc_hook);
     if (err && err != -EEXIST) {
-        std::cerr << "Failed to create TC hook: " << strerror(-err) << std::endl;
+        Dashboard::print_error("Failed to create TC hook");
         bpf_object__close(obj);
         return 1;
     }
     g_tc_hook_created = true;
-    if (err == -EEXIST) {
-        std::cout << "TC clsact qdisc already exists, reusing" << std::endl;
-    } else {
-        std::cout << "TC clsact qdisc created" << std::endl;
-    }
 
     // 步骤5: 附加 BPF 程序到 egress
     memset(&g_tc_opts, 0, sizeof(g_tc_opts));
@@ -1474,102 +1331,98 @@ int main(int argc, char *argv[]) {
 
     err = bpf_tc_attach(&g_tc_hook, &g_tc_opts);
     if (err) {
-        std::cerr << "Failed to attach TC program: " << strerror(-err) << std::endl;
+        Dashboard::print_error("Failed to attach TC program");
         bpf_tc_hook_destroy(&g_tc_hook);
         bpf_object__close(obj);
         return 1;
     }
     g_tc_attached.store(true, std::memory_order_relaxed);
-
-    std::cout << "BPF program attached to " << ifname << " egress:" << std::endl;
-    std::cout << "  prog_id:  " << g_tc_opts.prog_id << std::endl;
-    std::cout << "  handle:   " << g_tc_opts.handle << std::endl;
-    std::cout << "  priority: " << g_tc_opts.priority << std::endl;
+    Dashboard::print_init_step("TC egress hook attached");
 
     // ========================================================================
     // 阶段6: 创建RingBuffer消费者
     // ========================================================================
 
-    // ring_buffer__new: 创建RingBuffer轮询器
-    // 参数:
-    //   rb_fd       - RingBuffer Map的文件描述符
-    //   handle_event - 事件回调函数
-    //   NULL        - 用户上下文 (未使用)
-    //   NULL        - 选项 (使用默认)
     struct ring_buffer *rb = ring_buffer__new(rb_fd, handle_event, NULL, NULL);
     if (!rb) {
-        std::cerr << "Failed to create ring buffer" << std::endl;
+        Dashboard::print_error("Failed to create ring buffer");
         bpf_object__close(obj);
         return 1;
     }
+    Dashboard::print_init_step("Ring buffer consumer created");
 
     // ========================================================================
     // 阶段7: 设置信号处理
     // ========================================================================
 
-    // 注册SIGINT (Ctrl+C) 处理函数
     signal(SIGINT, sig_handler);
-    // 注册SIGTERM (kill命令) 处理函数
     signal(SIGTERM, sig_handler);
-
-    // 注册致命信号处理函数 (用于程序崩溃时清理 TC 规则)
-    signal(SIGSEGV, fatal_sig_handler);  // 段错误
-    signal(SIGABRT, fatal_sig_handler);  // abort()
-    signal(SIGBUS, fatal_sig_handler);   // 总线错误
-    signal(SIGFPE, fatal_sig_handler);   // 浮点异常
+    signal(SIGSEGV, fatal_sig_handler);
+    signal(SIGABRT, fatal_sig_handler);
+    signal(SIGBUS, fatal_sig_handler);
+    signal(SIGFPE, fatal_sig_handler);
 
     // ========================================================================
     // Omega特性: 启动侧信道探测线程
     // ========================================================================
     g_probe = new ProbeManager();
     std::thread probe_thread(&ProbeManager::loop, g_probe);
-    std::cout << "[Probe] 🚀 侧信道探测引擎已启动 (3-Tier: Game→DNS→ICMP)" << std::endl;
+    Dashboard::print_init_step("Probe engine started");
 
     // ========================================================================
     // V-Max+特性: 启动三层防线配额管理线程
     // ========================================================================
     std::thread budget_thread(budget_manager_loop);
+    Dashboard::print_init_step("Budget manager started");
 
-    // 打印运行提示
-    std::cout << "\nNetPredictor V-Max+ is running. Press Ctrl+C to stop." << std::endl;
-    std::cout << "Use: sudo cat /sys/kernel/debug/tracing/trace_pipe" << std::endl;
-    std::cout << "to see kernel debug messages.\n" << std::endl;
+    // ========================================================================
+    // 创建并启动 Dashboard
+    // ========================================================================
+    g_dashboard = new Dashboard(ifname, stats_map_fd);
+    g_dashboard->warmup_mode = true;
+    g_dashboard->start();
 
     // ========================================================================
     // 阶段8: 主事件循环
     // ========================================================================
 
-    while (running.load(std::memory_order_relaxed)) {  // 【P9修复】使用 atomic load
-        // ring_buffer__poll: 轮询RingBuffer，调用回调处理新数据
-        // 参数1000: 超时时间（毫秒），即最多等待1秒
+    while (running.load(std::memory_order_relaxed)) {
         int err = ring_buffer__poll(rb, 1000);
 
-        // 错误处理
         if (err < 0 && err != -EINTR) {
-            // -EINTR是信号中断，属于正常情况
-            std::cerr << "Ring buffer poll error: " << err << std::endl;
-            break;                       // 其他错误则退出循环
+            break;
         }
-        // err >= 0 表示成功处理了err个事件
+
+        // 更新 Dashboard 探测状态
+        if (g_probe && g_dashboard) {
+            g_dashboard->probe_confidence = g_probe->get_confidence();
+            g_dashboard->probe_congestion = g_probe->get_congestion_index();
+        }
     }
 
     // ========================================================================
     // 阶段9: 清理和退出
     // ========================================================================
 
-    std::cout << "\nShutting down..." << std::endl;
+    // 停止 Dashboard
+    if (g_dashboard) {
+        g_dashboard->stop();
+        delete g_dashboard;
+        g_dashboard = nullptr;
+    }
+
+    std::cout << "\n\nShutting down..." << std::endl;
 
     // 停止探测线程
     if (g_probe) {
         g_probe->stop();
-        probe_thread.join();  // 等待线程结束
+        probe_thread.join();
         delete g_probe;
         g_probe = nullptr;
-        std::cout << "[Probe] 侧信道探测引擎已停止" << std::endl;
     }
 
     // 停止配额管理线程
-    budget_thread.join();  // 等待线程结束 (线程会检查 running 标志自动退出)
+    budget_thread.join();
 
     // 打印最终统计信息
     print_stats();
