@@ -5,6 +5,43 @@
 
 source "$(dirname "${BASH_SOURCE[0]}")/config.sh"
 
+# RTT 初始值常量（与 probe.sh 保持同步）
+RTT_INITIAL_US=999999000
+
+# =============================================================================
+# 格式化 RTT 显示（微秒 → 智能单位）
+# 输入：微秒值
+# 输出：格式化字符串（如 "0.5 ms" 或 "150 μs"）
+# =============================================================================
+format_rtt() {
+    local rtt_us=$1
+
+    if [ $rtt_us -ge 1000 ]; then
+        # >= 1ms: 显示毫秒（保留一位小数）
+        local ms=$((rtt_us / 1000))
+        local decimal=$(( (rtt_us % 1000) / 100 ))
+        if [ $decimal -eq 0 ]; then
+            echo "${ms} ms"
+        else
+            echo "${ms}.${decimal} ms"
+        fi
+    else
+        # < 1ms: 显示微秒
+        echo "${rtt_us} μs"
+    fi
+}
+
+# =============================================================================
+# 格式化 RTT 用于表格显示（固定宽度）
+# =============================================================================
+format_rtt_table() {
+    local rtt_us=$1
+    local width=${2:-10}
+
+    local formatted=$(format_rtt $rtt_us)
+    printf "%${width}s" "$formatted"
+}
+
 # =============================================================================
 # 绘制水平条形图
 # =============================================================================
@@ -81,14 +118,14 @@ render_dashboard() {
     local loss_level="${12}"
     local reorder="${13}"
 
-    # 探测统计
+    # 探测统计（注意：RTT 值现在是微秒）
     local probe_total="${14}"
     local probe_lost="${15}"
     local loss_rate="${16}"
-    local avg_rtt="${17}"
-    local min_rtt="${18}"
-    local max_rtt="${19}"
-    local measured_jitter="${20}"
+    local avg_rtt_us="${17}"
+    local min_rtt_us="${18}"
+    local max_rtt_us="${19}"
+    local jitter_us="${20}"
     local last_rtt="${21}"
     local last_status="${22}"
 
@@ -156,22 +193,27 @@ render_dashboard() {
 
     # 当前 RTT
     if [ "$last_status" = "ok" ]; then
-        printf "│ %-14s │ ${GREEN}%7s ms${NC}  │                           │\n" "当前 RTT" "$last_rtt"
+        printf "│ %-14s │ ${GREEN}%10s${NC}  │                           │\n" "当前 RTT" "$last_rtt ms"
     else
         printf "│ %-14s │ ${RED}%10s${NC}  │                           │\n" "当前 RTT" "丢包!"
     fi
 
-    printf "│ %-14s │ %7d ms  │                           │\n" "平均 RTT" "$avg_rtt"
+    # 平均/最小/最大 RTT（使用智能格式化）
+    local avg_formatted=$(format_rtt_table $avg_rtt_us 10)
+    printf "│ %-14s │ %s  │                           │\n" "平均 RTT" "$avg_formatted"
 
-    if [ "$min_rtt" -lt 999999 ]; then
-        printf "│ %-14s │ %7d ms  │                           │\n" "最小 RTT" "$min_rtt"
-        printf "│ %-14s │ %7d ms  │                           │\n" "最大 RTT" "$max_rtt"
+    if [ "$min_rtt_us" -lt $RTT_INITIAL_US ]; then
+        local min_formatted=$(format_rtt_table $min_rtt_us 10)
+        local max_formatted=$(format_rtt_table $max_rtt_us 10)
+        printf "│ %-14s │ %s  │                           │\n" "最小 RTT" "$min_formatted"
+        printf "│ %-14s │ %s  │                           │\n" "最大 RTT" "$max_formatted"
     else
         printf "│ %-14s │ %10s  │                           │\n" "最小 RTT" "-"
         printf "│ %-14s │ %10s  │                           │\n" "最大 RTT" "-"
     fi
 
-    printf "│ %-14s │ %7d ms  │                           │\n" "实测抖动" "$measured_jitter"
+    local jitter_formatted=$(format_rtt_table $jitter_us 10)
+    printf "│ %-14s │ %s  │                           │\n" "实测抖动" "$jitter_formatted"
 
     echo -e "├────────────────────────────────────────────────────────────────────┤"
     printf "│ %-14s │ %10d  │                           │\n" "探测总数" "$probe_total"
@@ -196,14 +238,15 @@ render_dashboard() {
 
 # =============================================================================
 # 渲染最终报告
+# 注意：RTT 值现在是微秒
 # =============================================================================
 render_final_report() {
     local probe_total="$1"
     local probe_lost="$2"
     local loss_rate="$3"
-    local avg_rtt="$4"
-    local min_rtt="$5"
-    local max_rtt="$6"
+    local avg_rtt_us="$4"
+    local min_rtt_us="$5"
+    local max_rtt_us="$6"
 
     clear
     echo ""
@@ -219,10 +262,15 @@ render_final_report() {
     printf "  │ %-20s │ %14d │\n" "丢包数" "$probe_lost"
     printf "  │ %-20s │ %13d%% │\n" "丢包率" "$loss_rate"
     echo -e "  ├──────────────────────┼────────────────┤"
-    printf "  │ %-20s │ %12dms │\n" "平均 RTT" "$avg_rtt"
-    if [ "$min_rtt" -lt 999999 ]; then
-        printf "  │ %-20s │ %12dms │\n" "最小 RTT" "$min_rtt"
-        printf "  │ %-20s │ %12dms │\n" "最大 RTT" "$max_rtt"
+
+    local avg_formatted=$(format_rtt $avg_rtt_us)
+    printf "  │ %-20s │ %14s │\n" "平均 RTT" "$avg_formatted"
+
+    if [ "$min_rtt_us" -lt $RTT_INITIAL_US ]; then
+        local min_formatted=$(format_rtt $min_rtt_us)
+        local max_formatted=$(format_rtt $max_rtt_us)
+        printf "  │ %-20s │ %14s │\n" "最小 RTT" "$min_formatted"
+        printf "  │ %-20s │ %14s │\n" "最大 RTT" "$max_formatted"
     fi
     echo -e "  └──────────────────────┴────────────────┘"
     echo ""

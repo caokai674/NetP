@@ -150,14 +150,16 @@ declare -a SCENARIO_WIFI=(
 # 特点：基础延迟高，拥塞时 RTT 变化更明显
 # =============================================================================
 declare -a SCENARIO_INTERNATIONAL=(
-    "150:10:0:0:4000:跨国链路正常"
-    "180:20:0:1:3000:轻微积压"
-    "220:40:20:3:2500:中度积压"
-    "280:60:50:5:2000:严重积压"
-    "350:80:80:10:2500:拥塞高峰!"
-    "280:50:40:5:2000:开始恢复"
-    "200:30:15:2:2000:继续恢复"
-    "150:10:0:0:4000:完全恢复"
+    # 注意：delay_add 是相对于 BASE_DELAY=150ms 的增量
+    # 跨国链路特点：基础延迟高，拥塞时 RTT 变化更明显
+    "0:10:0:0:4000:跨国链路正常"
+    "30:20:0:1:3000:轻微积压"
+    "70:40:20:3:2500:中度积压"
+    "130:60:50:5:2000:严重积压"
+    "200:80:80:10:2500:拥塞高峰!"
+    "130:50:40:5:2000:开始恢复"
+    "50:30:15:2:2000:继续恢复"
+    "0:10:0:0:4000:完全恢复"
 )
 
 # =============================================================================
@@ -298,17 +300,19 @@ apply_network_config() {
     eval "$cmd" 2>/dev/null || {
         # Fallback: 简单模式
         # 将 loss_level (0-100) 映射到合理的丢包率
+        # 修复：使用先乘后除避免整数除法精度丢失
         # level 0-20 -> 0-3%, level 20-50 -> 3-8%, level 50-80 -> 8-15%, level 80-100 -> 15-25%
         local fallback_loss=0
         if [ "$loss_level" -gt 0 ]; then
             if [ "$loss_level" -le 20 ]; then
                 fallback_loss=$((loss_level * 3 / 20))
             elif [ "$loss_level" -le 50 ]; then
-                fallback_loss=$((3 + (loss_level - 20) * 5 / 30))
+                # 修复：先乘后除
+                fallback_loss=$(( 3 + (loss_level - 20) * 50 / 300 ))
             elif [ "$loss_level" -le 80 ]; then
-                fallback_loss=$((8 + (loss_level - 50) * 7 / 30))
+                fallback_loss=$(( 8 + (loss_level - 50) * 70 / 300 ))
             else
-                fallback_loss=$((15 + (loss_level - 80) * 10 / 20))
+                fallback_loss=$(( 15 + (loss_level - 80) * 100 / 200 ))
             fi
         fi
         tc qdisc add dev "$iface" root netem \

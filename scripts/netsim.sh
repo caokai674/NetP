@@ -34,8 +34,13 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/netsim/config.sh"
 source "$SCRIPT_DIR/netsim/models.sh"
 source "$SCRIPT_DIR/netsim/scenarios.sh"
+source "$SCRIPT_DIR/netsim/dynamics.sh"
 source "$SCRIPT_DIR/netsim/probe.sh"
 source "$SCRIPT_DIR/netsim/dashboard.sh"
+
+# 动态模式开关（默认开启）
+DYNAMIC_MODE="${DYNAMIC_MODE:-1}"
+UPDATE_INTERVAL=0.1  # 100ms 更新间隔
 
 # =============================================================================
 # 参数解析
@@ -103,14 +108,29 @@ run_scenario() {
     local scenario_start=$(date +%s)
     local current_phase=1
 
+    # 初始化动态系统
+    if [ "$DYNAMIC_MODE" = "1" ]; then
+        init_dynamics
+    fi
+
     # 初始化第一阶段
     parse_phase_config "${phases_ref[0]}"
-    apply_network_config "$INTERFACE" "$BASE_DELAY" "$PHASE_DELAY" "$PHASE_JITTER" "$PHASE_LOSS_LEVEL" "$PHASE_REORDER"
+    if [ "$DYNAMIC_MODE" = "1" ]; then
+        set_target_values "$PHASE_DELAY" "$PHASE_JITTER" "$PHASE_LOSS_LEVEL" "$PHASE_REORDER"
+        update_current_values
+        apply_dynamic_config "$INTERFACE" "$BASE_DELAY"
+    else
+        apply_network_config "$INTERFACE" "$BASE_DELAY" "$PHASE_DELAY" "$PHASE_JITTER" "$PHASE_LOSS_LEVEL" "$PHASE_REORDER"
+    fi
     echo "1" > "$PHASE_FILE"
 
+    # 使用更精确的时间戳（毫秒级）
+    local start_ms=$(($(date +%s%N) / 1000000))
+
     while true; do
-        local now=$(date +%s)
-        local elapsed=$((now - scenario_start))
+        local now_ms=$(($(date +%s%N) / 1000000))
+        local elapsed_ms=$((now_ms - start_ms))
+        local elapsed=$((elapsed_ms / 1000))
 
         if [ $elapsed -ge $scenario_duration ]; then
             break
@@ -118,9 +138,6 @@ run_scenario() {
 
         # 更新探测统计
         update_probe_stats
-
-        # 计算当前应该在哪个阶段
-        local elapsed_ms=$((elapsed * 1000))
 
         # Get elapsed time within current cycle (for looping scenarios)
         local cycle_elapsed_ms=$elapsed_ms
@@ -150,17 +167,42 @@ run_scenario() {
 
             local idx=$((current_phase - 1))
             parse_phase_config "${phases_ref[$idx]}"
-            apply_network_config "$INTERFACE" "$BASE_DELAY" "$PHASE_DELAY" "$PHASE_JITTER" "$PHASE_LOSS_LEVEL" "$PHASE_REORDER"
+
+            if [ "$DYNAMIC_MODE" = "1" ]; then
+                # 动态模式：设置新目标（带随机化）
+                set_target_values "$PHASE_DELAY" "$PHASE_JITTER" "$PHASE_LOSS_LEVEL" "$PHASE_REORDER"
+            else
+                apply_network_config "$INTERFACE" "$BASE_DELAY" "$PHASE_DELAY" "$PHASE_JITTER" "$PHASE_LOSS_LEVEL" "$PHASE_REORDER"
+            fi
+        fi
+
+        # 动态模式：每 tick 更新（渐变 + 噪声）
+        if [ "$DYNAMIC_MODE" = "1" ]; then
+            update_current_values
+            apply_dynamic_config "$INTERFACE" "$BASE_DELAY"
         fi
 
         # 读取当前配置（用于显示）
         local idx=$((current_phase - 1))
         parse_phase_config "${phases_ref[$idx]}"
-        local total_delay=$((BASE_DELAY + PHASE_DELAY))
 
-        # 获取统计
+        # 动态模式下显示实际值，否则显示阶段目标值
+        local display_delay display_jitter display_loss display_reorder
+        if [ "$DYNAMIC_MODE" = "1" ]; then
+            display_delay=$((BASE_DELAY + DYN_CURRENT_DELAY))
+            display_jitter=$DYN_CURRENT_JITTER
+            display_loss=$DYN_CURRENT_LOSS
+            display_reorder=$DYN_CURRENT_REORDER
+        else
+            display_delay=$((BASE_DELAY + PHASE_DELAY))
+            display_jitter=$PHASE_JITTER
+            display_loss=$PHASE_LOSS_LEVEL
+            display_reorder=$PHASE_REORDER
+        fi
+
+        # 获取统计（RTT 值现在是微秒）
         local stats=$(get_stats_summary)
-        IFS=':' read -r probe_total probe_lost loss_rate avg_rtt min_rtt max_rtt measured_jitter <<< "$stats"
+        IFS=':' read -r probe_total probe_lost loss_rate avg_rtt_us min_rtt_us max_rtt_us jitter_us <<< "$stats"
 
         # 计算剩余时间
         local remaining=$((scenario_duration - elapsed))
@@ -176,21 +218,21 @@ run_scenario() {
             "$remaining" \
             "$INTERFACE" \
             "$BASE_DELAY" \
-            "$total_delay" \
-            "$PHASE_JITTER" \
-            "$PHASE_LOSS_LEVEL" \
-            "$PHASE_REORDER" \
+            "$display_delay" \
+            "$display_jitter" \
+            "$display_loss" \
+            "$display_reorder" \
             "$probe_total" \
             "$probe_lost" \
             "$loss_rate" \
-            "$avg_rtt" \
-            "$min_rtt" \
-            "$max_rtt" \
-            "$measured_jitter" \
+            "$avg_rtt_us" \
+            "$min_rtt_us" \
+            "$max_rtt_us" \
+            "$jitter_us" \
             "$LAST_RTT" \
             "$LAST_STATUS"
 
-        sleep 0.3
+        sleep $UPDATE_INTERVAL
     done
 }
 
@@ -214,11 +256,11 @@ cleanup() {
 
     cleanup_netsim "$INTERFACE"
 
-    # 获取最终统计
+    # 获取最终统计（RTT 值现在是微秒）
     local stats=$(get_stats_summary)
-    IFS=':' read -r probe_total probe_lost loss_rate avg_rtt min_rtt max_rtt measured_jitter <<< "$stats"
+    IFS=':' read -r probe_total probe_lost loss_rate avg_rtt_us min_rtt_us max_rtt_us jitter_us <<< "$stats"
 
-    render_final_report "$probe_total" "$probe_lost" "$loss_rate" "$avg_rtt" "$min_rtt" "$max_rtt"
+    render_final_report "$probe_total" "$probe_lost" "$loss_rate" "$avg_rtt_us" "$min_rtt_us" "$max_rtt_us"
 }
 
 # =============================================================================
@@ -261,11 +303,19 @@ main() {
 
     # 运行场景
     if [ "$SCENARIO" = "all" ]; then
-        local scenarios=(congestion oscillation route_change burst wifi)
+        # 修复：添加遗漏的 international 和 datacenter 场景
+        local scenarios=(congestion oscillation route_change burst wifi international datacenter)
         local per_scenario=$((DURATION / ${#scenarios[@]}))
         [ $per_scenario -lt 20 ] && per_scenario=20
 
         for s in "${scenarios[@]}"; do
+            # 为 international/datacenter 场景动态调整 BASE_DELAY
+            case "$s" in
+                international) BASE_DELAY=150 ;;
+                datacenter)    BASE_DELAY=1 ;;
+                wifi)          BASE_DELAY=10 ;;
+                *)             BASE_DELAY=50 ;;
+            esac
             run_scenario "$s" "$per_scenario"
             # 短暂恢复
             tc qdisc del dev "$INTERFACE" root 2>/dev/null || true
