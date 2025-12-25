@@ -239,14 +239,12 @@ private:
             std::cout << "│           \033[31m⚠ FUSE ACTIVE - Cloning Disabled\033[0m        │\n";
         }
 
-        // 探测状态 (如果有)
+        // 探测状态 (始终显示)
         int conf = probe_confidence.load();
-        if (conf > 0) {
-            std::cout << "├─────────────────────────────────────────────────────┤\n";
-            std::cout << "│ \033[32mProbe\033[0m     Conf: " << std::setw(3) << conf << "%"
-                      << "  Congestion: " << std::setw(3) << probe_congestion.load() << "%"
-                      << std::setw(13) << "" << "│\n";
-        }
+        std::cout << "├─────────────────────────────────────────────────────┤\n";
+        std::cout << "│ \033[32mProbe\033[0m     Conf: " << std::setw(3) << conf << "%"
+                  << "  Congestion: " << std::setw(3) << probe_congestion.load() << "%"
+                  << std::setw(13) << "" << "│\n";
 
         std::cout << "└─────────────────────────────────────────────────────┘\n";
         std::cout << "  Press Ctrl+C to stop" << std::flush;

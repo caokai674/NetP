@@ -1,0 +1,229 @@
+#!/bin/bash
+# =============================================================================
+# 网络模拟器 - 面板渲染
+# =============================================================================
+
+source "$(dirname "${BASH_SOURCE[0]}")/config.sh"
+
+# =============================================================================
+# 绘制水平条形图
+# =============================================================================
+draw_bar() {
+    local value=$1
+    local max=$2
+    local width=${3:-20}
+    local color=${4:-$GREEN}
+
+    local filled=0
+    if [ "$max" -gt 0 ]; then
+        filled=$((value * width / max))
+    fi
+    [ $filled -gt $width ] && filled=$width
+    [ $filled -lt 0 ] && filled=0
+
+    local bar=""
+    for ((i=0; i<filled; i++)); do
+        bar+="█"
+    done
+    for ((i=filled; i<width; i++)); do
+        bar+="░"
+    done
+
+    echo -e "${color}${bar}${NC}"
+}
+
+# =============================================================================
+# 绘制阶段进度条
+# =============================================================================
+draw_phase_progress() {
+    local current=$1
+    local total=$2
+    local loss_level=$3
+
+    local bar=""
+    for ((i=1; i<=total; i++)); do
+        if [ $i -lt $current ]; then
+            bar+="${DIM}──${NC}"
+        elif [ $i -eq $current ]; then
+            if [ "$loss_level" -eq 0 ]; then
+                bar+="${GREEN}▓▓${NC}"
+            elif [ "$loss_level" -lt 30 ]; then
+                bar+="${YELLOW}▓▓${NC}"
+            elif [ "$loss_level" -lt 60 ]; then
+                bar+="${RED}▓▓${NC}"
+            else
+                bar+="${RED}${BOLD}▓▓${NC}"
+            fi
+        else
+            bar+="░░"
+        fi
+    done
+    echo -e "$bar"
+}
+
+# =============================================================================
+# 渲染主面板
+# =============================================================================
+render_dashboard() {
+    local scenario="$1"
+    local scenario_desc="$2"
+    local current_phase="$3"
+    local total_phases="$4"
+    local phase_desc="$5"
+    local elapsed="$6"
+    local remaining="$7"
+    local iface="$8"
+    local base_delay="$9"
+
+    # 网络配置
+    local total_delay="${10}"
+    local jitter="${11}"
+    local loss_level="${12}"
+    local reorder="${13}"
+
+    # 探测统计
+    local probe_total="${14}"
+    local probe_lost="${15}"
+    local loss_rate="${16}"
+    local avg_rtt="${17}"
+    local min_rtt="${18}"
+    local max_rtt="${19}"
+    local measured_jitter="${20}"
+    local last_rtt="${21}"
+    local last_status="${22}"
+
+    # 清屏并定位
+    tput cup 0 0
+
+    # 标题
+    echo -e "${CYAN}╔══════════════════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${CYAN}║${NC}  ${BOLD}网络状况模拟器 v2.0${NC} - 高保真拥塞模拟                               ${CYAN}║${NC}"
+    echo -e "${CYAN}╠══════════════════════════════════════════════════════════════════════╣${NC}"
+    printf "${CYAN}║${NC}  接口: ${GREEN}%-8s${NC}  基准延迟: ${GREEN}%3dms${NC}  剩余: ${YELLOW}%3ds${NC}                       ${CYAN}║${NC}\n" "$iface" "$base_delay" "$remaining"
+    echo -e "${CYAN}╚══════════════════════════════════════════════════════════════════════╝${NC}"
+    echo ""
+
+    # 当前场景
+    echo -e "${BOLD}场景:${NC} ${MAGENTA}$scenario_desc${NC}"
+    echo ""
+
+    # 阶段进度
+    echo -e "${BOLD}拥塞周期:${NC} ${WHITE}$phase_desc${NC}"
+    local progress_bar=$(draw_phase_progress "$current_phase" "$total_phases" "$loss_level")
+    echo -e "  $progress_bar  [${current_phase}/${total_phases}]"
+    echo ""
+
+    # 网络配置表格
+    echo -e "${BOLD}┌─ 网络配置 (tc netem) ─────────────────────────────────────────────┐${NC}"
+    printf "│ %-14s │ %7dms  │ " "总延迟" "$total_delay"
+    draw_bar $total_delay 500 25
+    echo "│"
+    printf "│ %-14s │ %7dms  │ " "抖动" "$jitter"
+    draw_bar $jitter 100 25 "$CYAN"
+    echo "│"
+
+    # 丢包级别和模型
+    local loss_color="$GREEN"
+    local loss_model="无"
+    if [ "$loss_level" -gt 0 ]; then
+        if [ "$loss_level" -le 20 ]; then
+            loss_color="$YELLOW"
+            loss_model="轻度突发"
+        elif [ "$loss_level" -le 50 ]; then
+            loss_color="$YELLOW"
+            loss_model="中度突发"
+        elif [ "$loss_level" -le 80 ]; then
+            loss_color="$RED"
+            loss_model="重度突发"
+        else
+            loss_color="$RED"
+            loss_model="极端突发"
+        fi
+    fi
+    printf "│ %-14s │ ${loss_color}%6d%%${NC}    │ " "丢包级别" "$loss_level"
+    draw_bar $loss_level 100 25 "$loss_color"
+    echo "│"
+    printf "│ %-14s │ %-10s │                           │\n" "丢包模型" "$loss_model"
+
+    printf "│ %-14s │ %6d%%    │ " "乱序" "$reorder"
+    draw_bar $reorder 20 25 "$MAGENTA"
+    echo "│"
+    echo -e "${BOLD}└────────────────────────────────────────────────────────────────────┘${NC}"
+    echo ""
+
+    # 实测统计表格
+    echo -e "${BOLD}┌─ 实测统计 ─────────────────────────────────────────────────────────┐${NC}"
+
+    # 当前 RTT
+    if [ "$last_status" = "ok" ]; then
+        printf "│ %-14s │ ${GREEN}%7s ms${NC}  │                           │\n" "当前 RTT" "$last_rtt"
+    else
+        printf "│ %-14s │ ${RED}%10s${NC}  │                           │\n" "当前 RTT" "丢包!"
+    fi
+
+    printf "│ %-14s │ %7d ms  │                           │\n" "平均 RTT" "$avg_rtt"
+
+    if [ "$min_rtt" -lt 999999 ]; then
+        printf "│ %-14s │ %7d ms  │                           │\n" "最小 RTT" "$min_rtt"
+        printf "│ %-14s │ %7d ms  │                           │\n" "最大 RTT" "$max_rtt"
+    else
+        printf "│ %-14s │ %10s  │                           │\n" "最小 RTT" "-"
+        printf "│ %-14s │ %10s  │                           │\n" "最大 RTT" "-"
+    fi
+
+    printf "│ %-14s │ %7d ms  │                           │\n" "实测抖动" "$measured_jitter"
+
+    echo -e "├────────────────────────────────────────────────────────────────────┤"
+    printf "│ %-14s │ %10d  │                           │\n" "探测总数" "$probe_total"
+    printf "│ %-14s │ %10d  │                           │\n" "丢包数" "$probe_lost"
+
+    # 实测丢包率
+    if [ "$loss_rate" -gt 20 ]; then
+        printf "│ %-14s │ ${RED}%9d%%${NC}  │                           │\n" "实测丢包率" "$loss_rate"
+    elif [ "$loss_rate" -gt 5 ]; then
+        printf "│ %-14s │ ${YELLOW}%9d%%${NC}  │                           │\n" "实测丢包率" "$loss_rate"
+    else
+        printf "│ %-14s │ ${GREEN}%9d%%${NC}  │                           │\n" "实测丢包率" "$loss_rate"
+    fi
+
+    echo -e "${BOLD}└────────────────────────────────────────────────────────────────────┘${NC}"
+    echo ""
+
+    # 科学解释
+    echo -e "${DIM}提示: 在另一个终端运行 NetPredictor 或你的测试程序${NC}"
+    echo ""
+}
+
+# =============================================================================
+# 渲染最终报告
+# =============================================================================
+render_final_report() {
+    local probe_total="$1"
+    local probe_lost="$2"
+    local loss_rate="$3"
+    local avg_rtt="$4"
+    local min_rtt="$5"
+    local max_rtt="$6"
+
+    clear
+    echo ""
+    echo -e "${CYAN}╔══════════════════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${CYAN}║${NC}  ${BOLD}网络模拟完成 - 统计报告${NC}                                           ${CYAN}║${NC}"
+    echo -e "${CYAN}╚══════════════════════════════════════════════════════════════════════╝${NC}"
+    echo ""
+
+    echo -e "${BOLD}总体统计:${NC}"
+    echo -e "  ┌──────────────────────┬────────────────┐"
+    printf "  │ %-20s │ %14d │\n" "探测总数" "$probe_total"
+    printf "  │ %-20s │ %14d │\n" "成功数" "$((probe_total - probe_lost))"
+    printf "  │ %-20s │ %14d │\n" "丢包数" "$probe_lost"
+    printf "  │ %-20s │ %13d%% │\n" "丢包率" "$loss_rate"
+    echo -e "  ├──────────────────────┼────────────────┤"
+    printf "  │ %-20s │ %12dms │\n" "平均 RTT" "$avg_rtt"
+    if [ "$min_rtt" -lt 999999 ]; then
+        printf "  │ %-20s │ %12dms │\n" "最小 RTT" "$min_rtt"
+        printf "  │ %-20s │ %12dms │\n" "最大 RTT" "$max_rtt"
+    fi
+    echo -e "  └──────────────────────┴────────────────┘"
+    echo ""
+}
