@@ -1156,7 +1156,8 @@ int main(int argc, char *argv[]) {
     /* 阶段3: 获取 BPF Map 文件描述符 */
     struct bpf_map *policy_map = bpf_object__find_map_by_name(obj, "policy_map");
     struct bpf_map *weight_map = bpf_object__find_map_by_name(obj, "weight_map");
-    struct bpf_map *rb_map = bpf_object__find_map_by_name(obj, "rb");
+    struct bpf_map *rb_high_map = bpf_object__find_map_by_name(obj, "rb_high");
+    struct bpf_map *rb_low_map = bpf_object__find_map_by_name(obj, "rb_low");
     struct bpf_map *stats_map = bpf_object__find_map_by_name(obj, "stats_map");
     struct bpf_map *clone_budget_map = bpf_object__find_map_by_name(obj, "clone_budget_percpu");
     struct bpf_map *probe_map = bpf_object__find_map_by_name(obj, "probe_map");
@@ -1165,8 +1166,8 @@ int main(int argc, char *argv[]) {
     struct bpf_map *budget_config_map = bpf_object__find_map_by_name(obj, "budget_config_map");
     struct bpf_map *budget_status_map = bpf_object__find_map_by_name(obj, "budget_status_map");
 
-    if (!policy_map || !weight_map || !rb_map || !stats_map || !clone_budget_map ||
-        !probe_map || !report_map || !budget_config_map || !budget_status_map) {
+    if (!policy_map || !weight_map || !rb_high_map || !rb_low_map || !stats_map ||
+        !clone_budget_map || !probe_map || !report_map || !budget_config_map || !budget_status_map) {
         Dashboard::print_error("Failed to find BPF maps");
         bpf_object__close(obj);
         return 1;
@@ -1182,7 +1183,8 @@ int main(int argc, char *argv[]) {
     global_map_fd = bpf_map__fd(global_map);
     budget_config_map_fd = bpf_map__fd(budget_config_map);
     budget_status_map_fd = bpf_map__fd(budget_status_map);
-    int rb_fd = bpf_map__fd(rb_map);
+    int rb_high_fd = bpf_map__fd(rb_high_map);
+    int rb_low_fd = bpf_map__fd(rb_low_map);
 
     /* 阶段4: 初始化配置和权重 */
     int key = 0;
@@ -1275,14 +1277,30 @@ int main(int argc, char *argv[]) {
     g_tc_attached.store(true, std::memory_order_relaxed);
     Dashboard::print_init_step("TC egress hook attached");
 
-    /* 阶段6: 创建 RingBuffer 消费者 */
-    struct ring_buffer *rb = ring_buffer__new(rb_fd, handle_event, NULL, NULL);
+    /*
+     * 阶段6: 创建双通道 RingBuffer 消费者
+     *
+     * 使用 ring_buffer__add 将两个 Ring Buffer 合并到一个管理器中，
+     * 这样只需要一次 poll 调用就能处理两个通道的样本。
+     *
+     * 通道说明：
+     *   - rb_high：高优先级通道，丢包样本专用
+     *   - rb_low： 低优先级通道，其他样本
+     */
+    struct ring_buffer *rb = ring_buffer__new(rb_high_fd, handle_event, NULL, NULL);
     if (!rb) {
-        Dashboard::print_error("Failed to create ring buffer");
+        Dashboard::print_error("Failed to create ring buffer for high priority channel");
         bpf_object__close(obj);
         return 1;
     }
-    Dashboard::print_init_step("Ring buffer consumer created");
+
+    if (ring_buffer__add(rb, rb_low_fd, handle_event, NULL) < 0) {
+        Dashboard::print_error("Failed to add low priority channel to ring buffer");
+        ring_buffer__free(rb);
+        bpf_object__close(obj);
+        return 1;
+    }
+    Dashboard::print_init_step("Dual ring buffer consumer created");
 
     /* 阶段7: 设置信号处理 */
     signal(SIGINT, sig_handler);
