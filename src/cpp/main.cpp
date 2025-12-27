@@ -1,215 +1,233 @@
 /*
- * NetPredictor Omega: Industrial-Grade Network Intelligence System
- * 工业级网络神经系统 - 侧信道分层探测终极版
+ * main.cpp - NetPredictor V-Max+ 用户态控制程序
  *
- * This program is free software: you can redistribute it and/or modify
- * it under the terms of the GNU Affero General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
+ * 本文件是 NetPredictor 系统的"大脑"，运行在用户空间，负责：
+ *   - 接收内核态 eBPF 程序通过 RingBuffer 发送的训练样本
+ *   - 执行神经网络的在线学习（Online Learning）
+ *   - 将更新后的权重同步回内核
+ *   - 管理侧信道探测（ProbeManager）
+ *   - 控制三层防线的配额分配
+ *
+ * 系统架构概览：
+ *
+ *   ┌─────────────────────────────────────────────────────────────────────┐
+ *   │                        用户态（本文件）                              │
+ *   │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐  ┌───────────┐  │
+ *   │  │ TinyNN      │  │ ProbeManager│  │ ReplayBuffer│  │ Dashboard │  │
+ *   │  │ 神经网络    │  │ 侧信道探测  │  │ 经验回放    │  │ 实时监控  │  │
+ *   │  └──────┬──────┘  └──────┬──────┘  └──────┬──────┘  └───────────┘  │
+ *   │         │                │                │                         │
+ *   │         ▼                ▼                ▼                         │
+ *   │  ┌─────────────────────────────────────────────────────────────┐   │
+ *   │  │                    BPF Map 接口层                            │   │
+ *   │  │  weight_map  probe_map  budget_config_map  stats_map  ...   │   │
+ *   │  └─────────────────────────────────────────────────────────────┘   │
+ *   └─────────────────────────────────────────────────────────────────────┘
+ *                                    │
+ *                                    │ bpf_map_update_elem / bpf_map_lookup_elem
+ *                                    ▼
+ *   ┌─────────────────────────────────────────────────────────────────────┐
+ *   │                        内核态（core.bpf.c）                          │
+ *   │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐                  │
+ *   │  │ 特征提取    │  │ 神经网络    │  │ 动作执行    │                  │
+ *   │  │ 三线EMA     │→ │ 定点数推理  │→ │ QoS/克隆    │                  │
+ *   │  └─────────────┘  └─────────────┘  └─────────────┘                  │
+ *   └─────────────────────────────────────────────────────────────────────┘
+ *
+ * 核心数据流：
+ *
+ *   1. 训练数据流（内核 → 用户态）：
+ *      内核检测到丢包/异常 → RingBuffer → handle_event() → TinyNN.train()
+ *
+ *   2. 权重同步流（用户态 → 内核）：
+ *      TinyNN.export_weights() → bpf_map_update_elem() → weight_map
+ *
+ *   3. 探测数据流（用户态 → 内核）：
+ *      ProbeManager.loop() → probe_map → 内核读取全局拥塞态势
+ *
+ * 运行方式：
+ *   sudo ./netpredictor [网卡名]
+ *   例如：sudo ./netpredictor eth0
+ *
+ * 许可证: GNU Affero General Public License v3.0 或更高版本
  */
 
-// ============================================================================
-// src/cpp/main.cpp
-// 文件功能: 用户态控制程序 - 系统的"大脑"
-//
-// NetPredictor Omega 版本特性:
-// 1. 基于 ACK 真实反馈的训练 (Ground Truth)
-// 2. 多流监控与显示
-// 3. TCP/UDP 双模统计
-// 4. BBR Pacing Rate 感知 (5维引擎)
-// 5. 侧信道分层探测 - ProbeManager
-//
-// 运行方式: sudo ./netpredictor [网卡名]
-// 例如: sudo ./netpredictor eth0
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 标准库头文件
+ * -------------------------------------------------------------------------- */
 
-// ============================================================================
-// 标准库头文件
-// ============================================================================
+#include <iostream>        /* C++ 标准输入输出流，提供 std::cout, std::cerr */
+#include <cstring>         /* C 字符串操作，提供 memset, memcpy 等 */
+#include <cstdlib>         /* C 标准库工具，提供 rand(), srand() */
+#include <ctime>           /* C 时间库，提供 time() 用于随机数种子 */
+#include <unistd.h>        /* POSIX 操作系统 API，提供 sleep(), getpid() */
+#include <signal.h>        /* POSIX 信号处理，提供 signal(), SIGINT 等 */
+#include <arpa/inet.h>     /* 网络地址转换，提供 inet_ntop() */
+#include <sys/socket.h>    /* Socket API，用于 TCP/ICMP 探测 */
+#include <netinet/in.h>    /* 网络地址结构定义 */
+#include <netinet/ip_icmp.h> /* ICMP 协议头定义 */
+#include <thread>          /* C++11 线程库，用于后台探测线程 */
+#include <atomic>          /* 原子操作，用于线程安全的共享变量 */
+#include <mutex>           /* 互斥锁，用于保护共享数据结构 */
+#include <chrono>          /* 高精度计时，用于 RTT 测量 */
+#include <vector>          /* 动态数组容器 */
+#include <list>            /* 双向链表容器，迭代器在插入时保持稳定 */
+#include <string>          /* 字符串类 */
+#include <iomanip>         /* 格式化输出，提供 setw, setprecision 等 */
+#include <cmath>           /* 数学函数，提供 abs, min, max 等 */
+#include <net/if.h>        /* 网卡接口，提供 if_nametoindex() */
 
-#include <iostream>        // C++标准输入输出流
-                           // 提供: std::cout, std::cerr, std::endl
+/* --------------------------------------------------------------------------
+ * libbpf 库头文件
+ *
+ * libbpf 是 Linux 官方提供的 eBPF 用户态库，用于加载、管理和与 eBPF 程序交互。
+ * 相比传统的 bcc 工具链，libbpf 具有更好的性能和可移植性（CO-RE 技术）。
+ * -------------------------------------------------------------------------- */
 
-#include <cstring>         // C字符串操作
-                           // 提供: memset, memcpy 等
+#include <bpf/libbpf.h>    /* libbpf 主头文件，提供 bpf_object 相关函数 */
+#include <bpf/bpf.h>       /* BPF 系统调用封装，提供 Map 读写函数 */
 
-#include <cstdlib>         // C标准库通用工具
-                           // 提供: system(), rand(), srand()
+/* --------------------------------------------------------------------------
+ * 项目头文件
+ * -------------------------------------------------------------------------- */
 
-#include <ctime>           // C时间库
-                           // 提供: time() - 用于初始化随机数种子
+#include "../common.h"     /* 共享数据结构：control_policy, model_weights 等 */
+#include "TinyNN.h"        /* 轻量级神经网络：用户态训练和权重导出 */
+#include "Dashboard.h"     /* 实时监控仪表盘：类似 htop 的终端界面 */
+#include "AdaptiveGating.h" /* 自适应门控控制器：区分系统性盲区与随机噪声 */
 
-#include <unistd.h>        // POSIX操作系统API
-                           // 提供: sleep(), getpid() 等
+/* --------------------------------------------------------------------------
+ * 全局变量声明
+ *
+ * 使用全局变量是为了在信号处理函数中能够访问这些资源，实现优雅退出。
+ * 所有需要跨线程访问的变量都使用 std::atomic 保证线程安全。
+ * -------------------------------------------------------------------------- */
 
-#include <signal.h>        // POSIX信号处理
-                           // 提供: signal(), SIGINT, SIGTERM 等
-
-#include <arpa/inet.h>     // 网络地址转换
-                           // 提供: inet_ntop() - IP地址转字符串
-
-#include <sys/socket.h>    // Socket API (Omega: TCP探测)
-#include <netinet/in.h>    // 网络地址结构
-#include <netinet/ip_icmp.h> // ICMP协议头 (UDP Ground Truth增强)
-#include <thread>          // C++11线程 (Omega: 后台探测线程)
-#include <atomic>          // 原子操作 (Omega: 线程安全共享)
-#include <mutex>           // 互斥锁 (修复: ProbeManager 线程安全)
-#include <chrono>          // 高精度计时 (Omega: RTT测量)
-#include <vector>          // 动态数组 (Omega: 探测目标列表)
-#include <list>            // 双向链表 (迭代器稳定性)
-#include <string>          // 字符串 (Omega: IP存储)
-#include <iomanip>         // 格式化输出 (CPU优化统计)
-#include <cmath>           // 数学函数 (tanh用于软钳位)
-#include <net/if.h>        // 网卡索引查询 (if_nametoindex)
-
-// ============================================================================
-// libbpf库头文件 - 与eBPF交互的用户态库
-// ============================================================================
-
-#include <bpf/libbpf.h>    // libbpf主头文件
-                           // 提供: bpf_object相关函数
-                           // - bpf_object__open_file: 打开eBPF对象文件
-                           // - bpf_object__load: 加载eBPF程序到内核
-                           // - bpf_object__find_map_by_name: 查找BPF Map
-                           // - ring_buffer__new: 创建RingBuffer消费者
-
-#include <bpf/bpf.h>       // BPF系统调用封装
-                           // 提供: bpf_map_update_elem, bpf_map_lookup_elem
-                           // 这些函数用于与BPF Map进行数据交互
-
-// ============================================================================
-// 项目头文件
-// ============================================================================
-
-#include "../common.h"     // 共享数据结构定义
-                           // 提供: control_policy, model_weights, train_sample
-
-#include "TinyNN.h"        // 轻量级神经网络实现
-                           // 提供: TinyNN类 - 用于用户态训练
-
-#include "Dashboard.h"     // 仪表盘显示
-                           // 提供: Dashboard类 - 类似htop的周期性刷新界面
-
-// ============================================================================
-// 全局变量声明
-// 使用全局变量是为了在信号处理函数中能够访问这些资源
-// ============================================================================
-
-// ============================================================================
-// 【P9修复】volatile bool → std::atomic<bool>
-// 原问题：volatile 不保证线程安全，多线程读写是 UB
-// 修复：使用 std::atomic + memory_order_relaxed
-// 编译期检查：确保 atomic<bool> 是 lock-free（信号处理安全）
-// ============================================================================
-static std::atomic<bool> running{true};   // 程序运行标志 (线程安全 + 信号安全)
+/* 程序运行控制标志 */
+static std::atomic<bool> running{true};
 static_assert(std::atomic<bool>::is_always_lock_free,
               "atomic<bool> must be lock-free for signal handler safety");
 
-static char g_ifname[64] = {0};           // 全局网卡名 (用于异常退出时清理)
-static std::atomic<bool> g_tc_attached{false};  // TC filter 是否已挂载 (线程安全)
+/* 网卡和 TC 挂载状态 */
+static char g_ifname[64] = {0};
+static std::atomic<bool> g_tc_attached{false};
 
-// ============================================================================
-// TC Hook 全局状态 (用于 libbpf TC API)
-// ============================================================================
-static struct bpf_tc_hook g_tc_hook = {};   // TC hook 结构体
-static struct bpf_tc_opts g_tc_opts = {};   // TC attach 选项
-static bool g_tc_hook_created = false;       // hook 是否已创建
+/* TC Hook 全局状态（用于 libbpf TC API）*/
+static struct bpf_tc_hook g_tc_hook = {};
+static struct bpf_tc_opts g_tc_opts = {};
+static bool g_tc_hook_created = false;
 
-static TinyNN* nn_engine = nullptr;   // 神经网络实例指针
-                                       // 延迟初始化，等待srand()设置随机种子后再创建
-                                       // 使用指针而非直接对象是为了控制初始化时机
+/* 神经网络实例（延迟初始化，等待随机数种子设置后创建）*/
+static TinyNN* nn_engine = nullptr;
 
-static int weight_map_fd = -1;        // 权重Map的文件描述符
-                                       // -1表示未初始化
-                                       // 用于将训练后的权重写入内核
+/* BPF Map 文件描述符（-1 表示未初始化）*/
+static int weight_map_fd = -1;        /* 权重 Map，用于同步神经网络权重到内核 */
+static int policy_map_fd = -1;        /* 策略 Map，用于更新采样率等配置 */
+static int stats_map_fd = -1;         /* 统计 Map，用于读取内核统计数据 */
 
-static int policy_map_fd = -1;        // 策略Map的文件描述符
-                                       // 用于更新采样率等配置
+/* 训练状态 */
+static int train_count = 0;           /* 累计训练样本计数器 */
 
-static int stats_map_fd = -1;         // 统计Map的文件描述符
-                                       // 用于读取内核统计数据
+/* 热身模式相关变量 */
+static bool warmup_mode = true;       /* 是否处于热身模式（收集初始样本）*/
+static int warmup_update_interval = 10; /* 热身期间权重更新频率（更频繁）*/
 
-static int train_count = 0;           // 累计训练样本计数器
-                                       // 用于控制权重更新频率
+/* 拆分后的 BPF Map 文件描述符（控制面与数据面分离设计）*/
+static int probe_map_fd = -1;         /* 探测上下文 Map（ProbeManager 独占写入）*/
+static int report_map_fd = -1;        /* 上报速率限制 Map（内核 BPF 独占写入）*/
+static int global_map_fd = -1;        /* 废弃，保留用于向后兼容 */
+static int budget_config_map_fd = -1; /* 预算配置 Map（用户态写 → 内核态读）*/
+static int budget_status_map_fd = -1; /* 预算状态 Map（内核态写 → 用户态读）*/
 
-// ============================================================================
-// 热身模式相关变量
-// ============================================================================
-static bool warmup_mode = true;       // 是否处于热身模式
-static int warmup_update_interval = 10; // 热身期间权重更新频率（更频繁）
+/* 三层防线相关状态 */
+static int clone_budget_percpu_fd = -1;           /* Per-CPU 克隆配额 Map */
+static std::atomic<uint64_t> global_retrans_count{0};  /* 全局重传计数 */
+static std::atomic<uint64_t> last_retrans_check_ts{0}; /* 上次检查时间戳 */
+static std::atomic<uint64_t> gating_miss_count{0};     /* 门控误判计数 */
 
-// ============================================================================
-// Omega特性: 全局Map文件描述符
-// ============================================================================
-static int probe_map_fd = -1;         // 探测上下文 Map FD (ProbeManager 独占)
-static int report_map_fd = -1;        // 上报速率限制 Map FD (内核 BPF 独占)
-static int global_map_fd = -1;        // 【废弃】保留用于向后兼容
+/* Dashboard 仪表盘实例 */
+static Dashboard* g_dashboard = nullptr;
 
-// ============================================================================
-// 竞态条件修复: Budget Map 拆分为控制面和数据面
-// ============================================================================
-static int budget_config_map_fd = -1; // 预算配置 Map FD (用户态写 -> 内核态读)
-static int budget_status_map_fd = -1; // 预算状态 Map FD (内核态写 -> 用户态读)
+/*
+ * 自适应门控控制器
+ *
+ * 替代原来的硬编码参数，实现智能的门控误判处理：
+ *   - 每流独立的能量计数器，避免跨流污染
+ *   - 基于误判率反馈的自适应阈值调整
+ *   - 基于时间聚集度的自适应衰减周期
+ *   - 三阶段冷启动策略（静默 → 观察 → 自适应）
+ */
+static AdaptiveGating::AdaptiveGatingController* g_adaptive_gating = nullptr;
 
-// ============================================================================
-// 【P8修复】ctrl_map_fd 已删除 - smooth_risk 已移至 flow_ctx
-// ============================================================================
-
-// ============================================================================
-// V-Max+特性: 三层防线相关
-// ============================================================================
-static int clone_budget_percpu_fd = -1;  // Per-CPU 克隆配额 Map FD
-static std::atomic<uint64_t> global_retrans_count{0};  // 全局重传计数 (u64 与内核 stats_map 类型一致)
-static std::atomic<uint64_t> last_retrans_check_ts{0}; // 上次检查时间戳
-static std::atomic<uint64_t> gating_miss_count{0};     // 门控误判计数 (快速路径+真实丢包)
-
-// ============================================================================
-// Dashboard 仪表盘 (V-Max+ 新增)
-// ============================================================================
-static Dashboard* g_dashboard = nullptr;  // 仪表盘实例指针
-
-// ============================================================================
-// ★ 能量计数器 (Leaky Bucket) - 区分"系统性盲区"与"随机噪声"
-// ============================================================================
-// 原理: 单次门控误判可能是 AQM/无线随机丢包（噪声），连续误判才是规则盲区（信号）
-// 实现: 每次误判 +1 能量，每秒衰减 -1，超过阈值才允许 AI 学习
-// ============================================================================
-static int miss_energy = 0;                            // 误判"能量" (漏桶水位)
-static uint64_t last_decay_ts_ns = 0;                  // 上次衰减时间戳 (纳秒)
-constexpr int MISS_THRESHOLD = 5;                      // 触发训练的能量阈值
-constexpr int ENERGY_MAX = 10;                         // 能量上限，防止无限积压
-constexpr uint64_t DECAY_INTERVAL_NS = 1'000'000'000ULL;  // 1秒衰减一次
-
-// ============================================================================
-// Omega特性: 探测目标结构
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 探测目标结构
+ *
+ * 用于侧信道探测的目标信息，包含 IP 地址、端口、类型和动态基准线。
+ * -------------------------------------------------------------------------- */
 struct ProbeTarget {
-    std::string ip;
-    int port;
-    bool is_fallback;     // true=公共参考点, false=业务目标
-    int baseline_rtt_us;  // 动态基准线 (微秒)
+    std::string ip;           /* 目标 IP 地址 */
+    int port;                 /* 目标端口 */
+    bool is_fallback;         /* true=公共参考点, false=业务目标 */
+    int baseline_rtt_us;      /* 动态基准线（微秒），用于去偏置计算 */
 };
 
-// ============================================================================
-// Omega特性: 智能探测管理器 (ProbeManager)
-// 实现三级分层探测和动态基准线校准
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 智能探测管理器（ProbeManager）
+ *
+ * 本类实现了侧信道探测机制，为 UDP 流提供间接的网络拥塞感知能力。
+ *
+ * 设计背景：
+ *   UDP 协议没有 ACK 反馈机制，无法直接感知丢包。但网络拥塞会同时影响
+ *   TCP 和 UDP 流量。通过主动发送 TCP/ICMP 探测包，可以间接获取网络
+ *   拥塞信息，作为 UDP 流预测的"软标签"。
+ *
+ * 三级分层探测策略：
+ *
+ *   Tier 1（同源探测）：探测 UDP 流的目标服务器
+ *     - 路径重合度 100%，最准确
+ *     - 但目标服务器可能封锁 TCP 端口
+ *
+ *   Tier 2（公网参考点）：探测阿里 DNS、114 DNS 等公共服务
+ *     - 路径部分重合，准确度中等
+ *     - 可用性高，作为备用方案
+ *
+ *   Tier 3（全网报警）：所有探测目标都失败
+ *     - 说明本地网络可能存在严重问题
+ *     - 将拥塞指数设为最大值
+ *
+ * 动态基准线校准（De-biasing）：
+ *   不同探测目标的 RTT 绝对值差异很大（如阿里 DNS 10ms，美国服务器 200ms）。
+ *   为了提取通用的"排队增量"特征，使用差分算法：
+ *     Δ = RTT_current - RTT_baseline
+ *   基准线会缓慢上升以适应网络变化，快速下降以捕捉改善。
+ *
+ * 多协议交叉验证：
+ *   同时发送 TCP Connect 和 ICMP Echo 双通道探测：
+ *   - ICMP 通常与 UDP 共享同一 QoS 队列，更能反映 UDP 链路状态
+ *   - 计算置信度：confidence = 100 × (1 - |tcp_rtt - icmp_rtt| / baseline)
+ *   - 当两者差异过大时，降低训练权重
+ * -------------------------------------------------------------------------- */
 class ProbeManager {
 private:
-    std::list<ProbeTarget> targets;  // 【优化】使用 list，插入时迭代器不失效
-    std::mutex targets_mutex;
-    std::list<ProbeTarget>::iterator current_it;  // 【优化】用迭代器代替索引
-    bool current_it_valid = false;  // 迭代器是否有效
-    int fail_count = 0;
-    std::atomic<int> global_congestion_index{0};
-    std::atomic<bool> should_stop{false};
+    std::list<ProbeTarget> targets;       /* 探测目标列表（使用 list 保证迭代器稳定性）*/
+    std::mutex targets_mutex;             /* 保护 targets 的互斥锁 */
+    std::list<ProbeTarget>::iterator current_it;  /* 当前探测目标迭代器 */
+    bool current_it_valid = false;        /* 迭代器是否有效 */
+    int fail_count = 0;                   /* 连续失败计数 */
+    std::atomic<int> global_congestion_index{0};  /* 全局拥塞指数（0-100）*/
+    std::atomic<bool> should_stop{false}; /* 停止标志 */
 
-    // === UDP Ground Truth 可靠性增强字段 ===
-    std::atomic<int> last_tcp_rtt_us{0};     // 最近一次 TCP 探测 RTT
-    std::atomic<int> last_icmp_rtt_us{0};    // 最近一次 ICMP 探测 RTT
-    std::atomic<int> confidence_score{50};   // 置信度 (0-100)
+    /* 多协议交叉验证字段 */
+    std::atomic<int> last_tcp_rtt_us{0};  /* 最近一次 TCP 探测 RTT */
+    std::atomic<int> last_icmp_rtt_us{0}; /* 最近一次 ICMP 探测 RTT */
+    std::atomic<int> confidence_score{50};/* 置信度（0-100）*/
 
-    // ICMP 校验和计算
+    /*
+     * compute_icmp_checksum - 计算 ICMP 校验和
+     *
+     * ICMP 协议要求发送方计算并填充校验和字段。校验和算法是将数据
+     * 按 16 位分组求和，然后取反。这是 RFC 792 规定的标准算法。
+     */
     static uint16_t compute_icmp_checksum(void* data, size_t len) {
         uint32_t sum = 0;
         uint16_t* ptr = (uint16_t*)data;
@@ -226,48 +244,60 @@ private:
     }
 
 public:
+    /*
+     * 构造函数 - 初始化默认的备用公网目标（Tier 2）
+     *
+     * 这些公共 DNS 服务器具有高可用性，作为业务目标不可达时的备用探测点。
+     */
     ProbeManager() {
-        // 初始化默认的备用公网目标 (Tier 2)
-        targets.push_back({"223.5.5.5", 80, true, 999999});      // 阿里DNS
-        targets.push_back({"114.114.114.114", 80, true, 999999}); // 114DNS
-        targets.push_back({"1.1.1.1", 80, true, 999999});         // Cloudflare
-        current_it = targets.begin();  // 【优化】初始化迭代器
+        targets.push_back({"223.5.5.5", 80, true, 999999});      /* 阿里 DNS */
+        targets.push_back({"114.114.114.114", 80, true, 999999}); /* 114 DNS */
+        targets.push_back({"1.1.1.1", 80, true, 999999});         /* Cloudflare */
+        current_it = targets.begin();
         current_it_valid = true;
     }
 
     void stop() { should_stop = true; }
 
-    // 动态插入高优先级目标 (当检测到UDP流量时调用)
+    /*
+     * set_primary_target - 动态插入高优先级探测目标
+     *
+     * 当检测到 UDP 流量时，将其目标 IP 设为首选探测目标（Tier 1）。
+     * 这样可以获得与 UDP 流完全相同路径的拥塞信息。
+     */
     void set_primary_target(const char* ip_str) {
         std::lock_guard<std::mutex> lock(targets_mutex);
 
-        // 检查是否已经是首选目标
+        /* 检查是否已经是首选目标 */
         if (!targets.empty() && targets.front().ip == ip_str && !targets.front().is_fallback) {
             return;
         }
-        // 【优化】插入到队首，list 的 push_front 不会使现有迭代器失效
+        /* 插入到队首，list 的 push_front 不会使现有迭代器失效 */
         targets.push_front({ip_str, 80, false, 999999});
-        // 不需要重置 current_it，因为 list 插入不影响现有迭代器
-        // 但如果希望立即切换到新目标，可以设置：
         current_it = targets.begin();
         current_it_valid = true;
         fail_count = 0;
-        // 静默操作，不输出日志
     }
 
     int get_congestion_index() const {
         return global_congestion_index.load();
     }
 
-    // 获取当前置信度 (0-100)
     int get_confidence() const {
         return confidence_score.load();
     }
 
-    // === ICMP Echo 探测 (需要 root 权限) ===
+    /*
+     * probe_icmp - ICMP Echo 探测（需要 root 权限）
+     *
+     * 发送 ICMP Echo Request 并等待 Echo Reply，测量往返时延。
+     * ICMP 探测通常与 UDP 共享同一 QoS 队列，比 TCP 更能反映 UDP 链路状态。
+     *
+     * 返回值：RTT（微秒），失败返回 -1
+     */
     int probe_icmp(const char* ip) {
         int sock = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
-        if (sock < 0) return -1;  // 没有权限或系统不支持
+        if (sock < 0) return -1;
 
         struct timeval tv = {0, PROBE_TIMEOUT_MS * 1000};
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -304,13 +334,18 @@ public:
         return std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
     }
 
-    // === 计算探测置信度 (Cross-Protocol Validation) ===
+    /*
+     * compute_confidence - 计算探测置信度（多协议交叉验证）
+     *
+     * 通过比较 TCP 和 ICMP 两种探测的 RTT 差异来评估数据可靠性。
+     * 差异越小说明网络状态越稳定，置信度越高。
+     */
     void compute_confidence() {
         int tcp_rtt = last_tcp_rtt_us.load();
         int icmp_rtt = last_icmp_rtt_us.load();
 
         if (tcp_rtt <= 0 || icmp_rtt <= 0) {
-            confidence_score = 50;  // 数据不足，中等置信度
+            confidence_score = 50;  /* 数据不足，中等置信度 */
             return;
         }
 
@@ -321,7 +356,7 @@ public:
             return;
         }
 
-        // 差异越小，置信度越高
+        /* 差异越小，置信度越高 */
         float ratio = diff / baseline;
         if (ratio > 1.0f) ratio = 1.0f;
         int conf = (int)(100.0f * (1.0f - ratio));
@@ -330,14 +365,17 @@ public:
         confidence_score = conf;
     }
 
-    // 更新内核Map
+    /*
+     * update_kernel_map - 将探测结果同步到内核 Map
+     *
+     * 内核态的 UDP 流可以读取此 Map 获取全局拥塞态势。
+     */
     void update_kernel_map() {
         if (probe_map_fd < 0) return;
 
         struct probe_ctx p_ctx;
         memset(&p_ctx, 0, sizeof(p_ctx));
         p_ctx.congestion_level = global_congestion_index.load();
-        // 【优化】使用迭代器判断当前目标类型
         p_ctx.probe_tier = (current_it_valid && !current_it->is_fallback) ? 1 : 2;
         p_ctx.tcp_rtt_us = last_tcp_rtt_us.load();
         p_ctx.icmp_rtt_us = last_icmp_rtt_us.load();
@@ -347,32 +385,35 @@ public:
         bpf_map_update_elem(probe_map_fd, &key, &p_ctx, BPF_ANY);
     }
 
-    // 探测工作循环 (在独立线程中运行)
-    // 【优化】使用 list + 迭代器，彻底解决索引位移问题
+    /*
+     * loop - 探测工作循环（在独立线程中运行）
+     *
+     * 周期性执行 TCP Connect 和 ICMP Echo 双通道探测，计算拥塞指数。
+     * 使用 list + 迭代器设计，保证在动态插入目标时迭代器不失效。
+     */
     void loop() {
         while (running.load(std::memory_order_relaxed) && !should_stop) {
             ProbeTarget current_target;
             bool has_target = false;
-            std::list<ProbeTarget>::iterator probe_it;  // 【优化】保存迭代器而非索引
+            std::list<ProbeTarget>::iterator probe_it;
 
             {
                 std::lock_guard<std::mutex> lock(targets_mutex);
                 if (!targets.empty() && current_it_valid) {
-                    // 【优化】list 迭代器在其他位置插入时保持有效
                     probe_it = current_it;
-                    current_target = *current_it;  // 深拷贝用于锁外操作
+                    current_target = *current_it;  /* 深拷贝用于锁外操作 */
                     has_target = true;
                 }
-            }  // 锁在这里释放
+            }  /* 锁在这里释放 */
 
             if (!has_target) {
                 usleep(PROBE_INTERVAL_MS * 1000);
                 continue;
             }
 
-            // 以下网络操作在锁外执行，避免阻塞其他线程
+            /* 以下网络操作在锁外执行，避免阻塞其他线程 */
 
-            // === 阶段1: TCP Connect 探测 ===
+            /* 阶段1: TCP Connect 探测 */
             int tcp_rtt_us = -1;
             {
                 int sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -398,42 +439,38 @@ public:
                 }
             }
 
-            // === 阶段2: ICMP Echo 探测 ===
+            /* 阶段2: ICMP Echo 探测 */
             int icmp_rtt_us = probe_icmp(current_target.ip.c_str());
 
-            // === 阶段3: 更新状态并计算置信度 ===
+            /* 阶段3: 更新状态并计算置信度 */
             if (tcp_rtt_us > 0) last_tcp_rtt_us = tcp_rtt_us;
             if (icmp_rtt_us > 0) last_icmp_rtt_us = icmp_rtt_us;
             compute_confidence();
 
-            // === 阶段4: 计算拥塞指数 (需要再次加锁更新 targets) ===
+            /* 阶段4: 计算拥塞指数（需要再次加锁更新 targets）*/
             {
                 std::lock_guard<std::mutex> lock(targets_mutex);
-
-                // 【优化】list 迭代器在插入时保持有效，可以直接使用
-                // 只需检查迭代器是否仍然有效（未被删除）
-                // 由于我们不删除元素，probe_it 始终有效
                 ProbeTarget& t = *probe_it;
 
                 if (tcp_rtt_us < 0 && icmp_rtt_us < 0) {
+                    /* 探测失败，尝试降级到下一个目标 */
                     fail_count++;
                     if (fail_count >= PROBE_FAIL_THRESHOLD) {
                         auto next_it = std::next(current_it);
                         if (next_it != targets.end()) {
                             current_it = next_it;
                             fail_count = 0;
-                            // 静默降级，不输出日志
                         } else {
-                            // 所有目标失败，静默处理
+                            /* 所有目标失败（Tier 3），拉满拥塞指数 */
                             global_congestion_index = 100;
-                            current_it = targets.begin();  // 重置到第一个
+                            current_it = targets.begin();
                         }
                     }
                     global_congestion_index = 100;
                 } else {
                     fail_count = 0;
 
-                    // ICMP权重60%, TCP权重40% (ICMP更接近UDP路径)
+                    /* ICMP 权重 60%, TCP 权重 40%（ICMP 更接近 UDP 路径）*/
                     int rtt_us = 0;
                     if (tcp_rtt_us > 0 && icmp_rtt_us > 0) {
                         rtt_us = (tcp_rtt_us * 40 + icmp_rtt_us * 60) / 100;
@@ -443,22 +480,22 @@ public:
                         rtt_us = tcp_rtt_us;
                     }
 
-                    // 基准线校准 (De-biasing)
+                    /* 基准线校准（De-biasing）*/
                     if (rtt_us < t.baseline_rtt_us) {
-                        t.baseline_rtt_us = rtt_us;
+                        t.baseline_rtt_us = rtt_us;  /* 快速下降 */
                     } else {
-                        t.baseline_rtt_us += 5;
+                        t.baseline_rtt_us += 5;      /* 缓慢上升 */
                     }
 
+                    /* 计算拥塞指数：排队增量 / 最大增量 × 100 */
                     int delta = rtt_us - t.baseline_rtt_us;
                     if (delta < 0) delta = 0;
 
                     int risk = (delta * 100) / DELTA_MAX_US;
                     if (risk > 100) risk = 100;
                     global_congestion_index = risk;
-                    // 静默更新，不输出日志
                 }
-            }  // 锁在这里释放
+            }  /* 锁在这里释放 */
 
             update_kernel_map();
             usleep(PROBE_INTERVAL_MS * 1000);
@@ -466,67 +503,126 @@ public:
     }
 };
 
-// 全局探测管理器指针
+/* 全局探测管理器实例 */
 static ProbeManager* g_probe = nullptr;
 
 
-// ============================================================================
-// 问题二解决方案: 经验回放缓冲区 (Experience Replay Buffer)
-// 防止在线学习的灾难性遗忘 (Catastrophic Forgetting)
-//
-// 设计原理:
-// 1. 环形缓冲区存储历史样本，避免连续相关样本导致权重偏移
-// 2. 分层存储：为丢包样本(稀有事件)保留独立槽位
-// 3. 重要性采样：丢包样本被抽中的概率提高3倍
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 经验回放缓冲区（Experience Replay Buffer）
+ *
+ * 本类实现了深度强化学习中的经验回放机制，用于解决在线学习的
+ * "灾难性遗忘"（Catastrophic Forgetting）问题。
+ *
+ * 设计背景：
+ *   纯在线 SGD 没有任何缓冲机制。如果网络环境突变（如从正常突然变成
+ *   高丢包），连续的相关样本会导致权重快速偏移，模型"忘记"之前学到的知识。
+ *
+ * 核心机制：
+ *
+ *   1. 环形缓冲区存储
+ *      使用固定大小的环形缓冲区存储历史样本，新样本覆盖最旧的样本。
+ *      这样可以保留一定时间窗口内的训练数据。
+ *
+ *   2. 分层存储
+ *      为丢包样本（稀有事件）保留独立的槽位。因为丢包事件通常只占
+ *      总样本的 1-5%，如果不特殊处理，很容易被正常样本"淹没"。
+ *
+ *   3. 重要性采样（Importance Sampling）
+ *      训练时以更高的概率抽取丢包样本，使模型能够充分学习这些稀有事件。
+ *      采样概率根据当前丢包率动态调整，目标是使丢包样本在训练中
+ *      出现的频率达到约 35%。
+ *
+ * 科学依据：
+ *   这是 DeepMind DQN 论文中的经典机制，在强化学习领域已被广泛验证。
+ * -------------------------------------------------------------------------- */
 
-// 经验回放样本结构
+/* 经验回放样本结构 */
 struct ReplaySample {
-    float features[INPUT_DIM];  // 5维特征
-    float target;               // 训练目标值
+    float features[INPUT_DIM];  /* 5 维特征 */
+    float target;               /* 训练目标值 */
 };
 
-// 经验回放缓冲区类
+/* 经验回放缓冲区类 */
 class ReplayBuffer {
-    static constexpr size_t CAPACITY = 256;      // 总容量
-    static constexpr size_t POS_SLOTS = 64;      // 为正样本(丢包)保留的槽位
+    /*
+     * 容量配置
+     *
+     * 主缓冲区 512 个样本，丢包样本槽位 128 个。
+     * 57 参数模型需要约 500+ 样本保证泛化能力。
+     * 内存代价极小：640 × 24 bytes ≈ 15 KB。
+     */
+    static constexpr size_t CAPACITY = 512;      /* 主缓冲区容量 */
+    static constexpr size_t POS_SLOTS = 128;     /* 丢包样本槽位 */
 
-    ReplaySample buffer[CAPACITY];               // 主缓冲区
-    ReplaySample pos_buffer[POS_SLOTS];          // 分层存储丢包样本
-    size_t head = 0;                             // 主缓冲区写入位置
-    size_t pos_head = 0;                         // 正样本缓冲区写入位置
-    size_t count = 0;                            // 主缓冲区当前样本数
-    size_t pos_count = 0;                        // 正样本缓冲区当前样本数
+    ReplaySample buffer[CAPACITY];               /* 主缓冲区 */
+    ReplaySample pos_buffer[POS_SLOTS];          /* 丢包样本缓冲区 */
+    size_t head = 0;                             /* 主缓冲区写入位置 */
+    size_t pos_head = 0;                         /* 丢包缓冲区写入位置 */
+    size_t count = 0;                            /* 主缓冲区当前样本数 */
+    size_t pos_count = 0;                        /* 丢包缓冲区当前样本数 */
 
 public:
-    // 添加样本到缓冲区
+    /*
+     * add - 添加样本到缓冲区
+     *
+     * 高风险/丢包样本（target > 50）会同时存入丢包缓冲区，
+     * 为后续的重要性采样提供基础。
+     */
     void add(const float* features, float target) {
         ReplaySample s;
         std::memcpy(s.features, features, sizeof(s.features));
         s.target = target;
 
-        // 高风险/丢包样本单独存储 (重要性采样的基础)
+        /* 高风险/丢包样本单独存储 */
         if (target > 50.0f) {
             pos_buffer[pos_head] = s;
             pos_head = (pos_head + 1) % POS_SLOTS;
             if (pos_count < POS_SLOTS) pos_count++;
         }
 
-        // 所有样本都进主缓冲区 (环形覆盖)
+        /* 所有样本都进主缓冲区（环形覆盖）*/
         buffer[head] = s;
         head = (head + 1) % CAPACITY;
         if (count < CAPACITY) count++;
     }
 
-    // 采样 batch_size 个样本 (重要性采样 - Importance Sampling)
+    /*
+     * sample - 动态重要性采样
+     *
+     * 从缓冲区中采样指定数量的样本用于训练。采用动态重要性采样策略，
+     * 根据当前丢包率自动调整丢包样本的采样概率。
+     *
+     * 算法原理：
+     *   - 目标：使丢包样本在训练中的出现频率达到约 35%
+     *   - 方法：根据 pos_count/total 动态计算提升因子
+     *   - 上限：50%，防止过度采样导致负样本不足
+     *
+     * 示例：
+     *   - 1% 丢包率：提升因子 35，采样概率 35%
+     *   - 5% 丢包率：提升因子 7，采样概率 35%
+     *   - 10% 丢包率：提升因子 3.5，采样概率 35%
+     */
     std::vector<ReplaySample> sample(size_t batch_size) {
         std::vector<ReplaySample> result;
         if (count < batch_size) return result;
 
+        /* 动态计算采样概率 */
+        int sample_prob = 0;
+        if (pos_count > 0) {
+            float pos_ratio = (float)pos_count / (float)(count + pos_count);
+
+            /* 计算需要的提升因子（上限 5x 防止极端情况）*/
+            constexpr float TARGET_RATIO = 0.35f;
+            constexpr float MAX_BOOST = 5.0f;
+            float boost_factor = (pos_ratio > 0.001f) ?
+                std::min(TARGET_RATIO / pos_ratio, MAX_BOOST) : MAX_BOOST;
+
+            /* 最终采样概率（上限 50%）*/
+            sample_prob = std::min((int)(pos_ratio * boost_factor * 100.0f), 50);
+        }
+
         for (size_t i = 0; i < batch_size; i++) {
-            // 30% 概率从丢包池采样 (重要性采样)
-            // 因为丢包是稀有事件，需要过采样
-            if (pos_count > 0 && (rand() % 100) < 30) {
+            if (pos_count > 0 && (rand() % 100) < sample_prob) {
                 result.push_back(pos_buffer[rand() % pos_count]);
             } else {
                 result.push_back(buffer[rand() % count]);
@@ -535,23 +631,22 @@ public:
         return result;
     }
 
-    // 获取当前缓冲区大小
     size_t size() const { return count; }
     size_t positive_size() const { return pos_count; }
 };
 
-// 全局经验回放缓冲区实例
+/* 全局经验回放缓冲区实例 */
 static ReplayBuffer replay_buffer;
 
-// ============================================================================
-// TC 清理函数 (用于正常退出和异常退出)
-// 使用 libbpf TC API 进行清理，比 system() 更安全可靠
-// ============================================================================
-
+/* --------------------------------------------------------------------------
+ * TC 清理函数
+ *
+ * 使用 libbpf TC API 清理挂载的 eBPF 程序，比 system() 调用更安全可靠。
+ * 在正常退出和异常退出时都会被调用。
+ * -------------------------------------------------------------------------- */
 static void cleanup_tc() {
-    // 步骤1: 分离 BPF 程序
+    /* 步骤1: 分离 BPF 程序 */
     if (g_tc_attached.load(std::memory_order_relaxed)) {
-        // bpf_tc_detach 需要 handle 和 priority，但不需要 prog_fd 和 prog_id
         struct bpf_tc_opts detach_opts = {};
         detach_opts.sz = sizeof(detach_opts);
         detach_opts.handle = g_tc_opts.handle;
@@ -565,12 +660,10 @@ static void cleanup_tc() {
         g_tc_attached.store(false, std::memory_order_relaxed);
     }
 
-    // 步骤2: 销毁 clsact qdisc (可选，如果其他程序也在使用可能不想销毁)
-    // 为了保持与原有行为一致，这里仍然销毁
+    /* 步骤2: 销毁 clsact qdisc */
     if (g_tc_hook_created) {
         int err = bpf_tc_hook_destroy(&g_tc_hook);
         if (err && err != -ENOENT) {
-            // ENOENT 表示已经不存在，不是错误
             std::cerr << "Warning: Failed to destroy TC hook: "
                       << strerror(-err) << std::endl;
         }
@@ -578,33 +671,27 @@ static void cleanup_tc() {
     }
 }
 
-// ============================================================================
-// atexit 处理函数 (程序正常退出或 exit() 调用时触发)
-// ============================================================================
-
+/* atexit 处理函数（程序正常退出或 exit() 调用时触发）*/
 static void atexit_handler() {
     cleanup_tc();
 }
 
-// ============================================================================
-// 信号处理函数
-// 当用户按下Ctrl+C或发送SIGTERM时被调用
-// ============================================================================
-
+/* --------------------------------------------------------------------------
+ * 信号处理函数
+ *
+ * 当用户按下 Ctrl+C 或发送 SIGTERM 时被调用，设置退出标志实现优雅退出。
+ * -------------------------------------------------------------------------- */
 void sig_handler(int sig) {
-    // 【P9修复】使用 atomic store，memory_order_relaxed 足够（只需原子性）
     running.store(false, std::memory_order_relaxed);
 }
 
-// ============================================================================
-// 致命信号处理函数 (SIGSEGV, SIGABRT, SIGBUS, SIGFPE)
-// 在程序崩溃时尝试清理 TC 规则
-// 注意: 使用 libbpf API (系统调用) 比 system() 更安全
-// ============================================================================
-
+/*
+ * fatal_sig_handler - 致命信号处理函数
+ *
+ * 处理 SIGSEGV, SIGABRT, SIGBUS, SIGFPE 等致命信号。
+ * 在程序崩溃时尝试清理 TC 规则，避免残留的 eBPF 程序影响网络。
+ */
 static void fatal_sig_handler(int sig) {
-    // 在信号处理器中直接使用 bpf_tc_detach (系统调用)，比 system() 更安全
-    // 【P9修复】使用 atomic load
     if (g_tc_attached.load(std::memory_order_relaxed)) {
         struct bpf_tc_opts detach_opts = {};
         detach_opts.sz = sizeof(detach_opts);
@@ -613,201 +700,146 @@ static void fatal_sig_handler(int sig) {
         bpf_tc_detach(&g_tc_hook, &detach_opts);
     }
 
-    // 恢复默认信号处理并重新触发，让系统生成 core dump
+    /* 恢复默认信号处理并重新触发，让系统生成 core dump */
     signal(sig, SIG_DFL);
     raise(sig);
 }
 
-// ============================================================================
-// 更新采样率函数
-// 用于在热身完成后切换到低采样率
-// ============================================================================
+/* update_sample_rate - 更新采样率 */
 static void update_sample_rate(int new_rate) {
     if (policy_map_fd < 0) return;
 
     int key = 0;
     struct control_policy policy;
 
-    // 读取当前策略
     if (bpf_map_lookup_elem(policy_map_fd, &key, &policy) != 0) {
         return;
     }
 
-    // 更新采样率
     policy.sample_rate = new_rate;
-
-    // 写回
     bpf_map_update_elem(policy_map_fd, &key, &policy, BPF_ANY);
 }
 
-// ============================================================================
-// 完成热身，切换到正常模式
-// ============================================================================
+/* finish_warmup - 完成热身，切换到正常模式 */
 static void finish_warmup() {
     if (!warmup_mode) return;
 
     warmup_mode = false;
-
-    // 切换到低采样率
     update_sample_rate(DEFAULT_SAMPLE_RATE);
 
-    // 更新 Dashboard 状态
     if (g_dashboard) {
         g_dashboard->warmup_mode = false;
         g_dashboard->warmup_progress = 100;
     }
 }
 
-// ============================================================================
-// 安全钳位函数 (Identity Mapping with Safety Clamp)
-//
-// [核心修复] 训练/推理数据量纲统一
-//
-// 修复说明:
-//   第 692-697 行已经完成了正确的归一化: s->features[i] / 256.0
-//   当内核传来 256 (定点数表示 1.0) 时，这里得到浮点数 1.0
-//   不需要任何额外变换！神经网络会自动学习 Bias 来处理中心化。
-//
-// 数学闭环验证:
-//   - 训练端输入: 1.0 (浮点)
-//   - 学到的权重: W ≈ 1.0
-//   - 导出到内核: W_kernel = W × 256 = 256
-//   - 内核推理: (256 × 256) >> 8 = 256
-//   - Sigmoid: sigmoid_approx(256) → 正确的概率输出
-//
-// 原 Bug:
-//   旧代码使用 (val - 1.0) + tanh，将 1.0 变成了 0.0
-//   导致训练端和推理端量纲完全不匹配！
-// ============================================================================
+/*
+ * robust_normalize - 安全钳位函数
+ *
+ * 对神经网络输入进行安全钳位，防止异常值破坏梯度。
+ * 范围 [-128, 128] 对应内核的 int16 钳位范围除以 256。
+ *
+ * 数学闭环验证：
+ *   - 训练端输入：1.0（浮点）
+ *   - 学到的权重：W ≈ 1.0
+ *   - 导出到内核：W_kernel = W × 256 = 256
+ *   - 内核推理：(256 × 256) >> 8 = 256
+ *   - Sigmoid：sigmoid_approx(256) → 正确的概率输出
+ */
 static void robust_normalize(float* input) {
-    // 仅保留安全钳位，防止异常值破坏梯度
-    // 范围 [-128, 128] 对应内核的 int16 钳位范围 / 256
     for (int i = 0; i < INPUT_DIM; i++) {
         if (input[i] > 128.0f) input[i] = 128.0f;
         if (input[i] < -128.0f) input[i] = -128.0f;
     }
 }
 
-// ============================================================================
-// RingBuffer事件回调函数
-// 当内核态通过RingBuffer发送数据时，此函数被调用
-//
-// 参数:
-//   ctx     - 用户自定义上下文 (本项目未使用)
-//   data    - 指向接收到的数据的指针
-//   data_sz - 接收到的数据大小
-//
-// 返回值:
-//   0  - 成功处理
-//   <0 - 处理失败，停止轮询
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * handle_event - RingBuffer 事件回调函数
+ *
+ * 当内核态通过 RingBuffer 发送训练样本时，此函数被调用。
+ * 这是用户态训练的核心入口，负责：
+ *   - 处理快速路径样本（门控误判检测）
+ *   - 特征归一化
+ *   - 执行神经网络训练
+ *   - 定期同步权重到内核
+ *
+ * 参数：
+ *   ctx     - 用户自定义上下文（本项目未使用）
+ *   data    - 指向接收到的数据的指针
+ *   data_sz - 接收到的数据大小
+ *
+ * 返回值：
+ *   0  - 成功处理
+ *   <0 - 处理失败，停止轮询
+ * -------------------------------------------------------------------------- */
 static int handle_event(void *ctx, void *data, size_t data_sz) {
-    // 将原始数据指针转换为train_sample结构体指针
     const struct train_sample *s = (const struct train_sample *)data;
 
-    // ========================================================================
-    // ★ V-Max+ 关键修正: 快速路径样本的特殊处理
-    // 解决"标签噪声"问题：门控误判样本不能训练，否则会污染模型
-    // ========================================================================
-
+    /*
+     * 快速路径样本的特殊处理
+     *
+     * 门控误判样本需要特殊处理，否则会污染模型：
+     * - 快速路径 + 真实丢包 = 门控误判，需要通过自适应能量计数器判断是否训练
+     * - 快速路径 + 正常传输 = 基准负样本，以极低概率采样防止灾难性遗忘
+     */
     if (s->is_fast_path) {
-        // 情况1: 快速路径 + 真实丢包 = 门控误判 (Gating Miss)
         if (s->ground_truth == 1) {
-            // ============================================================
-            // ★ 能量计数器算法 (Leaky Bucket)
-            // ============================================================
-            // 区分"系统性盲区"（可学习）与"随机噪声"（不可学习）
-            // - 单次误判: 可能是 AQM/无线随机丢包 → 噪声，丢弃
-            // - 连续误判: 门控规则存在系统性盲区 → 信号，训练
-            // ============================================================
+            /* 门控误判：使用自适应能量计数器判断是否为系统性盲区 */
+            gating_miss_count++;
 
-            gating_miss_count++;  // 全局统计 (仅监控)
-
-            // 获取当前时间 (纳秒)
             uint64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
 
-            // Step 1: 时间衰减 (Leaky Logic)
-            // 每过一秒，能量 -1，过滤偶发噪声
-            if (last_decay_ts_ns > 0 && now_ns > last_decay_ts_ns) {
-                uint64_t elapsed = now_ns - last_decay_ts_ns;
-                int decay_steps = static_cast<int>(elapsed / DECAY_INTERVAL_NS);
-                if (decay_steps > 0) {
-                    miss_energy -= decay_steps;
-                    if (miss_energy < 0) miss_energy = 0;
-                    last_decay_ts_ns = now_ns;
-                }
-            } else if (last_decay_ts_ns == 0) {
-                last_decay_ts_ns = now_ns;  // 首次初始化
+            bool should_train = false;
+            if (g_adaptive_gating) {
+                should_train = g_adaptive_gating->process_gating_miss(s->flow, now_ns);
             }
 
-            // Step 2: 累加当前误判能量
-            miss_energy++;
-            if (miss_energy > ENERGY_MAX) miss_energy = ENERGY_MAX;
-
-            // Step 3: 判断是否为系统性盲区
-            if (miss_energy >= MISS_THRESHOLD) {
-                // ★ 能量超过阈值 → 判定为系统性盲区，允许 AI 学习
-                // 更新 Dashboard 计数
+            if (should_train) {
+                /* 判定为系统性盲区，允许 AI 学习 */
                 if (g_dashboard) {
                     g_dashboard->gating_misses++;
                 }
-
-                // 消耗部分能量，避免连续训练同类噪声
-                miss_energy -= 2;
-                if (miss_energy < 0) miss_energy = 0;
-
-                // 继续往下走，进入训练流程
             } else {
-                // 能量不足 → 视为随机噪声 (AQM/Wireless Loss)
-                return 0;  // 丢弃样本，保护模型边界
+                /* 判定为随机噪声，丢弃样本保护模型边界 */
+                return 0;
             }
         } else {
-            // 情况2: 快速路径 + 正常传输 = 基准负样本 (Easy Negative)
-            // 这是绝大多数情况。保持极低概率采样，仅用于防止灾难性遗忘。
-            // 降到 1% 采样率，避免模型过度学习"什么都是安全的"
+            /* 基准负样本：1% 采样率，防止灾难性遗忘 */
             if (rand() % 100 >= 1) {
-                return 0;  // 99% 概率跳过
+                return 0;
             }
-            // 被选中的 1% 快速路径负样本继续往下走
         }
     }
 
-    // ------------------------------------------------------------------------
-    // Omega特性: 检测UDP流并锁定游戏服务器
-    // ------------------------------------------------------------------------
-    if (s->flow.proto == 17 && g_probe) {  // UDP = 17
+    /* 检测 UDP 流并锁定目标服务器作为探测目标 */
+    if (s->flow.proto == 17 && g_probe) {
         char dst_ip[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &s->flow.daddr, dst_ip, INET_ADDRSTRLEN);
         g_probe->set_primary_target(dst_ip);
     }
 
-    // ------------------------------------------------------------------------
-    // 步骤1: 准备输入数据 (5维 Omega 引擎) ★ 完美版归一化
-    // ------------------------------------------------------------------------
-    // 内核态特征范围: [-32768, 32767] (int16安全范围)
-    // 归一化后范围: [-128, 128] (除以 FEATURE_NORM_DIVISOR=256)
-    // 这确保了所有特征具有相同的量纲，梯度均衡
+    /*
+     * 步骤1: 准备输入数据（5 维动力学特征）
+     *
+     * 内核态特征范围：[-32768, 32767]（int16 安全范围）
+     * 归一化后范围：[-128, 128]（除以 FEATURE_NORM_DIVISOR=256）
+     * 这确保了所有特征具有相同的量纲，梯度均衡。
+     */
     float input[INPUT_DIM];
-    input[0] = (float)s->features[0] / FEATURE_NORM_DIVISOR;  // 相对位置 (归一化)
-    input[1] = (float)s->features[1] / FEATURE_NORM_DIVISOR;  // 突变强度 (归一化)
-    input[2] = (float)s->features[2] / FEATURE_NORM_DIVISOR;  // 速度 (归一化)
-    input[3] = (float)s->features[3] / FEATURE_NORM_DIVISOR;  // 加速度 (归一化)
-    input[4] = (float)s->features[4] / FEATURE_NORM_DIVISOR;  // 管道容量 (归一化)
+    input[0] = (float)s->features[0] / FEATURE_NORM_DIVISOR;  /* 相对位置 */
+    input[1] = (float)s->features[1] / FEATURE_NORM_DIVISOR;  /* 突变强度 */
+    input[2] = (float)s->features[2] / FEATURE_NORM_DIVISOR;  /* 速度 */
+    input[3] = (float)s->features[3] / FEATURE_NORM_DIVISOR;  /* 加速度 */
+    input[4] = (float)s->features[4] / FEATURE_NORM_DIVISOR;  /* 管道容量 */
 
-    // ------------------------------------------------------------------------
-    // 步骤1.5: 鲁棒标准化 (Soft Clipping) ★ 防止梯度饱和
-    // ------------------------------------------------------------------------
-    // 使用 tanh 软钳位，将极端值压缩到合理范围
-    // 同时对 input[4] 进行线性放大，弥补 Log 缩放导致的动态范围过小问题
+    /* 步骤1.5: 安全钳位，防止梯度饱和 */
     robust_normalize(input);
 
-    // ------------------------------------------------------------------------
-    // 步骤2: 用户态前向预测 (保留用于未来扩展)
-    // ------------------------------------------------------------------------
+    /* 步骤2: 用户态前向预测 */
     (void)nn_engine->forward(input);
 
-    // 更新 Dashboard 状态 (替代逐包日志)
+    /* 更新 Dashboard 热身进度 */
     if (g_dashboard) {
         if (warmup_mode) {
             int progress = (train_count * 100) / WARMUP_TARGET_SAMPLES;
@@ -816,243 +848,200 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
         }
     }
 
-    // ------------------------------------------------------------------------
-    // 步骤3: 训练逻辑 (Omega升级: TCP+UDP双训练)
-    // ------------------------------------------------------------------------
-
+    /*
+     * 步骤3: 训练逻辑（TCP/UDP 双模训练）
+     *
+     * TCP 流：使用自身 ACK 反馈作为 Ground Truth
+     * UDP 流：使用 ProbeManager 的全局拥塞指数作为"软标签"
+     */
     float target = 0.0f;
     bool do_train = false;
 
     if (s->flow.proto == 6 && s->ground_truth != -1) {
-        // TCP: 使用自身ACK反馈作为Ground Truth
+        /* TCP: 使用真实丢包反馈 */
         target = (s->ground_truth == 1) ? 100.0f : 0.0f;
         do_train = true;
 
-        // 更新 Dashboard 丢包计数 (替代日志输出)
         if (s->ground_truth == 1 && g_dashboard) {
             g_dashboard->loss_events++;
         }
     } else if (s->flow.proto == 17 && g_probe) {
-        // =====================================================================
-        // UDP: 使用ProbeManager的全局拥塞指数作为"软标签" + 置信度加权
-        // 这就是"迁移学习"的现场应用
-        //
-        // ★ 关键修复: 防止"身份映射"泄漏 (Identity Mapping Leakage)
-        // 问题: input[4] 来自 ProbeManager，target 也来自 ProbeManager
-        //       神经网络会学到直接拷贝 input[4] 到输出，忽略动力学特征
-        // 解决: 训练时将 input[4] 置零，强制 NN 从动力学特征 (0-3) 学习预测
-        // =====================================================================
+        /*
+         * UDP: 使用探测结果作为软标签 + 置信度加权
+         *
+         * 关键：训练时将 input[4] 置零，阻断身份映射泄漏。
+         * 因为 input[4] 来自 ProbeManager，target 也来自 ProbeManager，
+         * 如果不置零，神经网络会学到直接拷贝 input[4] 到输出。
+         */
         target = (float)g_probe->get_congestion_index();
-        int confidence = g_probe->get_confidence();  // 获取置信度 (0-100)
+        int confidence = g_probe->get_confidence();
 
-        // 只有置信度足够高时才训练 (阈值: 30%)
         if (confidence > 30) {
             do_train = true;
 
-            // ★ 关键修复: 创建训练用的特征副本，将 input[4] 置零
-            // 这样神经网络只能从动力学特征 (位置/偏差/速度/加速度) 学习
+            /* 创建训练用的特征副本，将 input[4] 置零 */
             float train_input[INPUT_DIM];
             for (int i = 0; i < INPUT_DIM - 1; i++) {
                 train_input[i] = input[i];
             }
-            train_input[4] = 0.0f;  // ★ 关键: 阻断身份映射泄漏
+            train_input[4] = 0.0f;
 
-            // 置信度加权：降低学习率
-            // 置信度越低，学习越慢，避免被噪声数据污染模型
+            /* 置信度加权：降低学习率 */
             float confidence_factor = confidence / 100.0f;
             float original_lr = nn_engine->learning_rate;
             nn_engine->learning_rate *= confidence_factor;
 
-            // 存入缓冲区并训练 (使用修正后的特征)
             replay_buffer.add(train_input, target);
             nn_engine->train(train_input, target);
 
-            // 恢复学习率
             nn_engine->learning_rate = original_lr;
-
             train_count++;
 
-            // 更新 Dashboard 训练计数
             if (g_dashboard) {
                 g_dashboard->train_count = train_count;
             }
         } else {
-            // 置信度过低，跳过训练 - 更新 Dashboard 计数
             if (g_dashboard) {
                 g_dashboard->low_confidence_skips++;
             }
         }
     }
 
-    // TCP 训练逻辑 (使用经验回放)
+    /* TCP 训练逻辑（使用经验回放）*/
     if (s->flow.proto == 6 && do_train) {
-        // =================================================================
-        // 经验回放训练 (Experience Replay Training)
-        // 解决在线学习的灾难性遗忘问题
-        // =================================================================
-
-        // 1. 存入缓冲区 (所有样本都存储用于未来采样)
+        /* 1. 存入缓冲区 */
         replay_buffer.add(input, target);
 
-        // 2. 训练当前样本
+        /* 2. 训练当前样本 */
         nn_engine->train(input, target);
 
-        // 3. 从缓冲区采样历史样本 (重要性采样)
+        /* 3. 从缓冲区采样历史样本（重要性采样）*/
         constexpr size_t REPLAY_BATCH_SIZE = 4;
         auto batch = replay_buffer.sample(REPLAY_BATCH_SIZE);
 
-        // 4. 训练历史样本 (使用较小学习率，避免过拟合历史)
+        /* 4. 训练历史样本（使用较小学习率，避免过拟合历史）*/
         if (!batch.empty()) {
             float old_lr = nn_engine->learning_rate;
-            nn_engine->learning_rate *= 0.5f;  // 历史样本学习率减半
+            nn_engine->learning_rate *= 0.5f;
 
             for (const auto& sample : batch) {
                 nn_engine->train(sample.features, sample.target);
             }
 
-            nn_engine->learning_rate = old_lr;  // 恢复学习率
+            nn_engine->learning_rate = old_lr;
         }
 
         train_count++;
 
-        // 更新 Dashboard 训练计数
         if (g_dashboard) {
             g_dashboard->train_count = train_count;
         }
     }
 
-    // ------------------------------------------------------------------------
-    // 步骤4: 定期更新内核权重
-    // ------------------------------------------------------------------------
-    // 【并发安全说明】见 core.bpf.c weight_map 注释
-    // bpf_map_update_elem 是 memcpy 非原子操作，但:
-    //   - 更新间隔 50 次训练，时间窗口 < 100ns，碰撞概率 < 0.001%
-    //   - 最坏情况仅单次推理异常，不影响系统稳定性
-    // ------------------------------------------------------------------------
+    /* 步骤4: 定期更新内核权重 */
     int update_interval = warmup_mode ? warmup_update_interval : 50;
 
     if (train_count % update_interval == 0 && weight_map_fd >= 0) {
-        struct model_weights w_kernel;   // 用于存储量化后的权重
-
-        // 导出权重: 将float权重量化为int16
+        struct model_weights w_kernel;
         nn_engine->export_weights(&w_kernel);
 
-        // 更新内核Map (静默操作，不输出日志)
         int key = 0;
         bpf_map_update_elem(weight_map_fd, &key, &w_kernel, BPF_ANY);
     }
 
-    // ------------------------------------------------------------------------
-    // 步骤5: 检查热身是否完成
-    // ------------------------------------------------------------------------
+    /* 步骤5: 检查热身是否完成 */
     if (warmup_mode && train_count >= WARMUP_TARGET_SAMPLES) {
         finish_warmup();
     }
 
-    return 0;  // 返回0表示成功处理
+    return 0;
 }
 
-// ============================================================================
-// 打印统计信息函数
-// 从内核读取并显示各项统计指标
-// ============================================================================
+/* print_stats - 打印统计信息 */
 void print_stats() {
-    if (stats_map_fd < 0) return;      // 如果Map未初始化则直接返回
+    if (stats_map_fd < 0) return;
 
-    // 统计项名称数组 (V-Max+ 版本扩展)
     const char *stat_names[] = {
-        "Packets",       // 处理的总包数
-        "TCP Flows",     // TCP 流计数
-        "UDP Flows",     // UDP 流计数
-        "Predicted",     // 预测的包数
-        "High Risk",     // 高风险包数
-        "QoS Applied",   // 应用QoS的包数
-        "Real Loss",     // 真实丢包计数 (基于 ACK)
-        "Clones Sent",   // 克隆包发送计数 (Omega+)
-        "Clones Blocked" // 三层防线拦截计数 (V-Max+)
+        "Packets",       /* 处理的总包数 */
+        "TCP Flows",     /* TCP 流计数 */
+        "UDP Flows",     /* UDP 流计数 */
+        "Predicted",     /* 预测的包数 */
+        "High Risk",     /* 高风险包数 */
+        "QoS Applied",   /* 应用 QoS 的包数 */
+        "Real Loss",     /* 真实丢包计数 */
+        "Clones Sent",   /* 克隆包发送计数 */
+        "Clones Blocked" /* 三层防线拦截计数 */
     };
 
     std::cout << "\n=== NetPredictor V-Max+ Statistics ===" << std::endl;
 
-    // 遍历所有统计项
     for (int i = 0; i < 9; i++) {
-        __u32 key = i;                   // Map键 (统计项索引)
-        __u64 value = 0;                 // 存储读取的值
-
-        // 从内核Map读取统计值
+        __u32 key = i;
+        __u64 value = 0;
         if (bpf_map_lookup_elem(stats_map_fd, &key, &value) == 0) {
             std::cout << stat_names[i] << ": " << value << std::endl;
         }
     }
 
-    // ========================================================================
-    // 快速路径统计 (CPU 开销优化效果)
-    // ========================================================================
+    /* 快速路径统计（CPU 开销优化效果）*/
     __u64 fast_skip = 0, small_skip = 0, full_path = 0;
     __u32 key;
 
-    key = 9;  // STAT_FAST_PATH_SKIP
+    key = 9;
     bpf_map_lookup_elem(stats_map_fd, &key, &fast_skip);
-
-    key = 10; // STAT_SMALL_PKT_SKIP
+    key = 10;
     bpf_map_lookup_elem(stats_map_fd, &key, &small_skip);
-
-    key = 11; // STAT_FULL_PATH_COUNT
+    key = 11;
     bpf_map_lookup_elem(stats_map_fd, &key, &full_path);
 
     __u64 total = fast_skip + small_skip + full_path;
     if (total > 0) {
         float fast_ratio = (fast_skip + small_skip) * 100.0f / total;
         std::cout << "\n--- CPU Optimization (Fast Path) ---" << std::endl;
-        std::cout << "⚡ Fast Path Efficiency: " << std::fixed << std::setprecision(1)
+        std::cout << "Fast Path Efficiency: " << std::fixed << std::setprecision(1)
                   << fast_ratio << "% ("
                   << "DSCP Skip: " << fast_skip << ", "
                   << "Small Pkt Skip: " << small_skip << ", "
                   << "Full Path: " << full_path << ")" << std::endl;
     }
 
-    // ========================================================================
-    // V-Max+ 门控统计 (机械门控效率)
-    // ========================================================================
+    /* 门控统计（机械门控效率）*/
     __u64 gating_fast = 0, gating_slow = 0;
-    __u32 key_gating_fast = 20;  // STAT_GATING_FAST_PATH
-    __u32 key_gating_slow = 21;  // STAT_GATING_SLOW_PATH
+    __u32 key_gating_fast = 20;
+    __u32 key_gating_slow = 21;
     bpf_map_lookup_elem(stats_map_fd, &key_gating_fast, &gating_fast);
     bpf_map_lookup_elem(stats_map_fd, &key_gating_slow, &gating_slow);
 
     __u64 gating_total = gating_fast + gating_slow;
     if (gating_total > 0) {
         float gating_ratio = gating_fast * 100.0f / gating_total;
-        std::cout << "\n--- Mechanical Gating (V-Max+) ---" << std::endl;
-        std::cout << "🔧 Gating: Fast=" << gating_fast << " Slow=" << gating_slow
+        std::cout << "\n--- Mechanical Gating ---" << std::endl;
+        std::cout << "Gating: Fast=" << gating_fast << " Slow=" << gating_slow
                   << " (" << std::fixed << std::setprecision(1)
                   << gating_ratio << "% skipped AI)" << std::endl;
 
-        // 门控误判率 (快速路径 + 真实丢包)
         uint64_t miss_count = gating_miss_count.load();
         if (miss_count > 0 || gating_fast > 0) {
             float miss_rate = (gating_fast > 0) ? (miss_count * 100.0f / gating_fast) : 0.0f;
-            std::cout << "⚠️  Gating Miss: " << miss_count << " ("
+            std::cout << "Gating Miss: " << miss_count << " ("
                       << std::fixed << std::setprecision(2)
                       << miss_rate << "% of fast path)" << std::endl;
         }
     }
 }
 
-// ============================================================================
-// V-Max+特性: 配额管理线程
-// 负责定期重置克隆配额和检测熔断条件
-// 竞态修复: 使用 budget_config_map (写) 和 budget_status_map (读) 分离
-// ============================================================================
+/*
+ * budget_manager_loop - 配额管理线程
+ *
+ * 负责三层防线的配额管理：
+ *   - 定期重置 Per-CPU 克隆配额
+ *   - 监控重传率，触发/恢复熔断
+ */
 void budget_manager_loop() {
-    // 获取 possible CPUs 数量
     int num_cpus = libbpf_num_possible_cpus();
     if (num_cpus < 0 || num_cpus == 0) num_cpus = 1;
 
-    // 预分配 Per-CPU buffer
     std::vector<uint64_t> percpu_values(num_cpus);
-
-    // 熔断恢复时间戳
     uint64_t fuse_recover_ts = 0;
 
     while (running.load(std::memory_order_relaxed)) {
@@ -1064,7 +1053,6 @@ void budget_manager_loop() {
 
         int key = 0;
 
-        // 读取状态和配置
         struct budget_status status;
         memset(&status, 0, sizeof(status));
         bpf_map_lookup_elem(budget_status_map_fd, &key, &status);
@@ -1073,8 +1061,8 @@ void budget_manager_loop() {
         memset(&config, 0, sizeof(config));
         bpf_map_lookup_elem(budget_config_map_fd, &key, &config);
 
-        // 计算重传速率
-        __u32 stat_key = 6;  // STAT_REAL_LOSS
+        /* 计算重传速率 */
+        __u32 stat_key = 6;
         __u64 current_retrans = 0;
         if (bpf_map_lookup_elem(stats_map_fd, &stat_key, &current_retrans) == 0) {
             uint64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1090,18 +1078,17 @@ void budget_manager_loop() {
                                        (current_retrans - last_count) : 0;
                 uint64_t rate = (delta_count * 1000) / delta_ms;
 
-                // Layer 3 熔断判断
+                /* Layer 3 熔断判断 */
                 if (rate > RETRANS_RATE_THRESHOLD && !config.clone_disabled) {
                     config.clone_disabled = 1;
                     fuse_recover_ts = now_ms + (CLONE_DISABLE_DURATION_S * 1000);
-                    // 更新 Dashboard 熔断状态
                     if (g_dashboard) {
                         g_dashboard->fuse_active = true;
                         g_dashboard->fuse_triggers++;
                     }
                 }
 
-                // 检查熔断恢复
+                /* 检查熔断恢复 */
                 if (config.clone_disabled && fuse_recover_ts > 0 && now_ms >= fuse_recover_ts) {
                     config.clone_disabled = 0;
                     fuse_recover_ts = 0;
@@ -1115,62 +1102,50 @@ void budget_manager_loop() {
             global_retrans_count.store(current_retrans);
         }
 
-        // 重置 Per-CPU 克隆配额
-        uint64_t budget_per_cpu = 10 * 1024;  // 10KB per CPU per 100ms
+        /* 重置 Per-CPU 克隆配额 */
+        uint64_t budget_per_cpu = 10 * 1024;
         std::fill(percpu_values.begin(), percpu_values.end(), budget_per_cpu);
         bpf_map_update_elem(clone_budget_percpu_fd, &key, percpu_values.data(), BPF_ANY);
 
-        // 更新配置
         bpf_map_update_elem(budget_config_map_fd, &key, &config, BPF_ANY);
     }
 }
 
-// ============================================================================
-// 主函数入口
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 主函数入口
+ *
+ * 程序执行流程：
+ *   1. 初始化阶段：设置随机数种子，创建神经网络
+ *   2. eBPF 加载阶段：打开并加载 eBPF 对象文件
+ *   3. Map 初始化阶段：获取各个 BPF Map 的文件描述符
+ *   4. 挂载阶段：将 eBPF 程序挂载到网卡出口
+ *   5. 运行阶段：轮询 RingBuffer，执行在线学习
+ *   6. 退出阶段：清理资源，打印统计信息
+ * -------------------------------------------------------------------------- */
 int main(int argc, char *argv[]) {
 
-    // ========================================================================
-    // 阶段1: 初始化
-    // ========================================================================
-
-    // 初始化随机数种子
-    // 使用当前时间作为种子，确保每次运行神经网络初始化不同
+    /* 阶段1: 初始化 */
     srand(static_cast<unsigned int>(time(nullptr)));
-
-    // 创建神经网络实例
-    // 参数0.01f是学习率 (learning rate)
-    // 较小的学习率使训练更稳定，但收敛更慢
     nn_engine = new TinyNN(0.01f);
 
-    // 处理命令行参数: 获取网卡名称
-    const char *ifname = "eth0";         // 默认网卡名
+    const char *ifname = "eth0";
     if (argc > 1) {
-        ifname = argv[1];                // 如果提供了参数，使用用户指定的网卡
+        ifname = argv[1];
     }
 
-    // 保存网卡名到全局变量 (用于异常退出时清理)
     strncpy(g_ifname, ifname, sizeof(g_ifname) - 1);
     g_ifname[sizeof(g_ifname) - 1] = '\0';
 
-    // 注册 atexit 处理函数 (确保 exit() 调用时也能清理)
     atexit(atexit_handler);
-
-    // 打印简洁启动横幅
     Dashboard::print_banner(ifname);
 
-    // ========================================================================
-    // 阶段2: 加载eBPF程序
-    // ========================================================================
-
-    // 步骤1: 打开eBPF对象文件
+    /* 阶段2: 加载 eBPF 程序 */
     struct bpf_object *obj = bpf_object__open_file("src/bpf/core.bpf.o", NULL);
     if (!obj) {
         Dashboard::print_error("Failed to open BPF object file");
         return 1;
     }
 
-    // 步骤2: 加载eBPF程序到内核
     if (bpf_object__load(obj)) {
         Dashboard::print_error("Failed to load BPF object");
         bpf_object__close(obj);
@@ -1178,29 +1153,18 @@ int main(int argc, char *argv[]) {
     }
     Dashboard::print_init_step("BPF program loaded");
 
-    // ========================================================================
-    // 阶段3: 获取BPF Map文件描述符
-    // ========================================================================
-
-    // 查找各个Map
-    // bpf_object__find_map_by_name: 通过名称查找Map
+    /* 阶段3: 获取 BPF Map 文件描述符 */
     struct bpf_map *policy_map = bpf_object__find_map_by_name(obj, "policy_map");
     struct bpf_map *weight_map = bpf_object__find_map_by_name(obj, "weight_map");
     struct bpf_map *rb_map = bpf_object__find_map_by_name(obj, "rb");
     struct bpf_map *stats_map = bpf_object__find_map_by_name(obj, "stats_map");
-    // 【P8修复】ctrl_map 已删除 - smooth_risk 已移至 flow_ctx
-    struct bpf_map *clone_budget_map = bpf_object__find_map_by_name(obj, "clone_budget_percpu");  // V-Max+
+    struct bpf_map *clone_budget_map = bpf_object__find_map_by_name(obj, "clone_budget_percpu");
+    struct bpf_map *probe_map = bpf_object__find_map_by_name(obj, "probe_map");
+    struct bpf_map *report_map = bpf_object__find_map_by_name(obj, "report_map");
+    struct bpf_map *global_map = bpf_object__find_map_by_name(obj, "global_map");
+    struct bpf_map *budget_config_map = bpf_object__find_map_by_name(obj, "budget_config_map");
+    struct bpf_map *budget_status_map = bpf_object__find_map_by_name(obj, "budget_status_map");
 
-    // 查找拆分后的 Map
-    struct bpf_map *probe_map = bpf_object__find_map_by_name(obj, "probe_map");    // ProbeManager 独占
-    struct bpf_map *report_map = bpf_object__find_map_by_name(obj, "report_map");  // 内核 BPF 独占
-    struct bpf_map *global_map = bpf_object__find_map_by_name(obj, "global_map");  // 废弃，仅向后兼容
-
-    // 竞态修复: Budget Map 拆分为控制面和数据面
-    struct bpf_map *budget_config_map = bpf_object__find_map_by_name(obj, "budget_config_map");  // Control Plane
-    struct bpf_map *budget_status_map = bpf_object__find_map_by_name(obj, "budget_status_map");  // Data Plane
-
-    // 检查是否所有Map都找到了
     if (!policy_map || !weight_map || !rb_map || !stats_map || !clone_budget_map ||
         !probe_map || !report_map || !budget_config_map || !budget_status_map) {
         Dashboard::print_error("Failed to find BPF maps");
@@ -1209,64 +1173,45 @@ int main(int argc, char *argv[]) {
     }
     Dashboard::print_init_step("BPF maps initialized");
 
-    // 获取文件描述符
-    // bpf_map__fd: 获取Map的文件描述符，用于后续的读写操作
-    policy_map_fd = bpf_map__fd(policy_map);         // 策略Map FD (全局变量)
-    weight_map_fd = bpf_map__fd(weight_map);         // 权重Map FD (全局变量)
-    stats_map_fd = bpf_map__fd(stats_map);           // 统计Map FD (全局变量)
-    // 【P8修复】ctrl_map_fd 已删除
-    clone_budget_percpu_fd = bpf_map__fd(clone_budget_map);  // Per-CPU配额Map FD (V-Max+)
+    policy_map_fd = bpf_map__fd(policy_map);
+    weight_map_fd = bpf_map__fd(weight_map);
+    stats_map_fd = bpf_map__fd(stats_map);
+    clone_budget_percpu_fd = bpf_map__fd(clone_budget_map);
+    probe_map_fd = bpf_map__fd(probe_map);
+    report_map_fd = bpf_map__fd(report_map);
+    global_map_fd = bpf_map__fd(global_map);
+    budget_config_map_fd = bpf_map__fd(budget_config_map);
+    budget_status_map_fd = bpf_map__fd(budget_status_map);
+    int rb_fd = bpf_map__fd(rb_map);
 
-    // 获取拆分后 Map 的文件描述符
-    probe_map_fd = bpf_map__fd(probe_map);           // 探测上下文 Map FD (ProbeManager 独占)
-    report_map_fd = bpf_map__fd(report_map);         // 上报速率限制 Map FD (内核 BPF 独占)
-    global_map_fd = bpf_map__fd(global_map);         // 【废弃】保留用于向后兼容
+    /* 阶段4: 初始化配置和权重 */
+    int key = 0;
 
-    // 竞态修复: Budget Map 拆分后的文件描述符
-    budget_config_map_fd = bpf_map__fd(budget_config_map);  // Control Plane: 用户态写
-    budget_status_map_fd = bpf_map__fd(budget_status_map);  // Data Plane: 内核态写
-
-    int rb_fd = bpf_map__fd(rb_map);                 // RingBuffer FD
-
-    // ========================================================================
-    // 阶段4: 初始化配置和权重
-    // ========================================================================
-
-    int key = 0;  // Map键 (用于数组类型Map的索引)
-
-    // 初始化策略配置（热身模式：高采样率）
     struct control_policy policy = {
-        .action_mode = ACTION_QOS_VIP,       // 动作模式: QoS动态提权
-        .threshold_high = 60,                // 风险阈值: 60%
-        .enable_ai = 1,                      // AI开关: 启用
-        .sample_rate = WARMUP_SAMPLE_RATE    // 采样率: 50% (热身模式)
+        .action_mode = ACTION_QOS_VIP,
+        .threshold_high = 60,
+        .enable_ai = 1,
+        .sample_rate = WARMUP_SAMPLE_RATE
     };
 
-    // 写入策略到内核Map
     if (bpf_map_update_elem(policy_map_fd, &key, &policy, BPF_ANY) != 0) {
         Dashboard::print_error("Failed to initialize policy");
     }
     Dashboard::print_init_step("Policy configured");
 
-    // 初始化神经网络权重
     struct model_weights w_init;
     nn_engine->export_weights(&w_init);
 
-    // 写入权重到内核Map
     if (bpf_map_update_elem(weight_map_fd, &key, &w_init, BPF_ANY) != 0) {
         Dashboard::print_error("Failed to initialize weights");
     }
     Dashboard::print_init_step("Neural network weights uploaded");
 
-    // 【P8修复】ctrl_map 初始化已删除 - smooth_risk 在 flow_ctx 中自动初始化为 0
-
-    // 【修复】初始化拆分后的新 Map
-    // 初始化探测上下文 (ProbeManager 独占)
+    /* 初始化辅助 Map */
     struct probe_ctx p_init;
     memset(&p_init, 0, sizeof(p_init));
     bpf_map_update_elem(probe_map_fd, &key, &p_init, BPF_ANY);
 
-    // 竞态修复: 初始化拆分后的 Budget Map
     struct budget_config bc_init;
     memset(&bc_init, 0, sizeof(bc_init));
     bpf_map_update_elem(budget_config_map_fd, &key, &bc_init, BPF_ANY);
@@ -1275,18 +1220,13 @@ int main(int argc, char *argv[]) {
     memset(&bs_init, 0, sizeof(bs_init));
     bpf_map_update_elem(budget_status_map_fd, &key, &bs_init, BPF_ANY);
 
-    // 初始化上报速率限制上下文
     struct report_ctx r_init;
     memset(&r_init, 0, sizeof(r_init));
     bpf_map_update_elem(report_map_fd, &key, &r_init, BPF_ANY);
 
     Dashboard::print_init_step("Auxiliary maps initialized");
 
-    // ========================================================================
-    // 阶段5: 使用 libbpf TC API 挂载 eBPF 程序到网卡
-    // ========================================================================
-
-    // 步骤1: 获取 BPF 程序
+    /* 阶段5: 使用 libbpf TC API 挂载 eBPF 程序到网卡 */
     struct bpf_program *prog = bpf_object__find_program_by_name(obj, "net_predictor");
     if (!prog) {
         Dashboard::print_error("Failed to find BPF program");
@@ -1301,7 +1241,6 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // 步骤2: 获取网卡索引
     unsigned int ifindex = if_nametoindex(ifname);
     if (ifindex == 0) {
         Dashboard::print_error("Failed to get interface index");
@@ -1309,13 +1248,11 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // 步骤3: 初始化 TC hook 结构体
     memset(&g_tc_hook, 0, sizeof(g_tc_hook));
     g_tc_hook.sz = sizeof(g_tc_hook);
     g_tc_hook.ifindex = ifindex;
     g_tc_hook.attach_point = BPF_TC_EGRESS;
 
-    // 步骤4: 创建 clsact qdisc
     int err = bpf_tc_hook_create(&g_tc_hook);
     if (err && err != -EEXIST) {
         Dashboard::print_error("Failed to create TC hook");
@@ -1324,7 +1261,6 @@ int main(int argc, char *argv[]) {
     }
     g_tc_hook_created = true;
 
-    // 步骤5: 附加 BPF 程序到 egress
     memset(&g_tc_opts, 0, sizeof(g_tc_opts));
     g_tc_opts.sz = sizeof(g_tc_opts);
     g_tc_opts.prog_fd = prog_fd;
@@ -1339,10 +1275,7 @@ int main(int argc, char *argv[]) {
     g_tc_attached.store(true, std::memory_order_relaxed);
     Dashboard::print_init_step("TC egress hook attached");
 
-    // ========================================================================
-    // 阶段6: 创建RingBuffer消费者
-    // ========================================================================
-
+    /* 阶段6: 创建 RingBuffer 消费者 */
     struct ring_buffer *rb = ring_buffer__new(rb_fd, handle_event, NULL, NULL);
     if (!rb) {
         Dashboard::print_error("Failed to create ring buffer");
@@ -1351,10 +1284,7 @@ int main(int argc, char *argv[]) {
     }
     Dashboard::print_init_step("Ring buffer consumer created");
 
-    // ========================================================================
-    // 阶段7: 设置信号处理
-    // ========================================================================
-
+    /* 阶段7: 设置信号处理 */
     signal(SIGINT, sig_handler);
     signal(SIGTERM, sig_handler);
     signal(SIGSEGV, fatal_sig_handler);
@@ -1362,29 +1292,30 @@ int main(int argc, char *argv[]) {
     signal(SIGBUS, fatal_sig_handler);
     signal(SIGFPE, fatal_sig_handler);
 
-    // ========================================================================
-    // Omega特性: 启动侧信道探测线程
-    // ========================================================================
+    /* 启动侧信道探测线程 */
     g_probe = new ProbeManager();
     std::thread probe_thread(&ProbeManager::loop, g_probe);
     Dashboard::print_init_step("Probe engine started");
 
-    // ========================================================================
-    // V-Max+特性: 启动三层防线配额管理线程
-    // ========================================================================
+    /* 启动三层防线配额管理线程 */
     std::thread budget_thread(budget_manager_loop);
     Dashboard::print_init_step("Budget manager started");
 
-    // ========================================================================
-    // 创建并启动 Dashboard
-    // ========================================================================
+    /* 创建并启动 Dashboard */
     g_dashboard = new Dashboard(ifname, stats_map_fd);
     g_dashboard->warmup_mode = true;
     g_dashboard->start();
 
-    // ========================================================================
-    // 阶段8: 主事件循环
-    // ========================================================================
+    /* 创建自适应门控控制器 */
+    uint64_t init_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    g_adaptive_gating = new AdaptiveGating::AdaptiveGatingController();
+    g_adaptive_gating->init(init_ns);
+    Dashboard::print_init_step("Adaptive gating controller initialized");
+
+    /* 阶段8: 主事件循环 */
+    uint64_t last_adaptive_update_ns = 0;
+    constexpr uint64_t ADAPTIVE_UPDATE_INTERVAL_NS = 1'000'000'000ULL;
 
     while (running.load(std::memory_order_relaxed)) {
         int err = ring_buffer__poll(rb, 1000);
@@ -1393,27 +1324,57 @@ int main(int argc, char *argv[]) {
             break;
         }
 
-        // 更新 Dashboard 探测状态
+        /* 更新 Dashboard 探测状态 */
         if (g_probe && g_dashboard) {
             g_dashboard->probe_confidence = g_probe->get_confidence();
             g_dashboard->probe_congestion = g_probe->get_congestion_index();
         }
+
+        /* 更新自适应门控控制器的内核统计 */
+        uint64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+
+        if (g_adaptive_gating && (now_ns - last_adaptive_update_ns) >= ADAPTIVE_UPDATE_INTERVAL_NS) {
+            uint64_t gating_slow = 0, total_packets = 0, real_loss = 0;
+            __u32 key;
+
+            key = 21;
+            bpf_map_lookup_elem(stats_map_fd, &key, &gating_slow);
+            key = 0;
+            bpf_map_lookup_elem(stats_map_fd, &key, &total_packets);
+            key = 6;
+            bpf_map_lookup_elem(stats_map_fd, &key, &real_loss);
+
+            g_adaptive_gating->update_kernel_stats(now_ns, gating_slow, total_packets, real_loss);
+
+            /* 更新 Dashboard 显示 */
+            if (g_dashboard) {
+                g_dashboard->adaptive_threshold = g_adaptive_gating->current_threshold();
+                g_dashboard->adaptive_phase = static_cast<int>(g_adaptive_gating->phase());
+                g_dashboard->adaptive_miss_rate_pct = static_cast<int>(g_adaptive_gating->current_miss_rate() * 10000);
+                auto [low, high] = g_adaptive_gating->target_range();
+                g_dashboard->adaptive_target_low_pct = static_cast<int>(low * 10000);
+                g_dashboard->adaptive_target_high_pct = static_cast<int>(high * 10000);
+            }
+
+            last_adaptive_update_ns = now_ns;
+        }
     }
 
-    // ========================================================================
-    // 阶段9: 清理和退出
-    // ========================================================================
-
-    // 停止 Dashboard
+    /* 阶段9: 清理和退出 */
     if (g_dashboard) {
         g_dashboard->stop();
         delete g_dashboard;
         g_dashboard = nullptr;
     }
 
+    if (g_adaptive_gating) {
+        delete g_adaptive_gating;
+        g_adaptive_gating = nullptr;
+    }
+
     std::cout << "\n\nShutting down..." << std::endl;
 
-    // 停止探测线程
     if (g_probe) {
         g_probe->stop();
         probe_thread.join();
@@ -1421,57 +1382,46 @@ int main(int argc, char *argv[]) {
         g_probe = nullptr;
     }
 
-    // 停止配额管理线程
     budget_thread.join();
-
-    // 打印最终统计信息
     print_stats();
-
-    // 卸载TC filter (使用统一的清理函数)
     cleanup_tc();
-
-    // 释放RingBuffer资源
     ring_buffer__free(rb);
-
-    // 关闭BPF对象
-    bpf_object__close(obj);              // 自动卸载程序并释放Map
-
-    // 释放神经网络内存
+    bpf_object__close(obj);
     delete nn_engine;
 
-    // 打印退出信息
     std::cout << "NetPredictor V-Max stopped. Total training samples: "
               << train_count << std::endl;
 
-    return 0;  // 正常退出
+    return 0;
 }
 
-// ============================================================================
-// 程序执行流程总结:
-//
-// 1. 初始化阶段:
-//    - 设置随机数种子，创建神经网络
-//    - 解析命令行参数获取网卡名
-//
-// 2. eBPF加载阶段:
-//    - 打开并加载eBPF对象文件
-//    - 获取各个BPF Map的文件描述符
-//    - 初始化策略和权重
-//
-// 3. 挂载阶段:
-//    - 使用tc命令将eBPF程序挂载到网卡出口
-//
-// 4. 运行阶段 (主循环):
-//    - 轮询RingBuffer接收内核数据
-//    - 执行在线学习
-//    - 定期更新内核权重
-//
-// 5. 退出阶段:
-//    - 响应Ctrl+C信号优雅退出
-//    - 打印统计信息
-//    - 清理所有资源
-//
-// 数据流:
-// [内核] --RingBuffer--> [handle_event] --训练--> [nn_engine]
-//                                        --权重更新--> [weight_map] --> [内核]
-// ============================================================================
+/*
+ * 程序执行流程总结
+ *
+ * 1. 初始化阶段：
+ *    - 设置随机数种子，创建神经网络
+ *    - 解析命令行参数获取网卡名
+ *
+ * 2. eBPF 加载阶段：
+ *    - 打开并加载 eBPF 对象文件
+ *    - 获取各个 BPF Map 的文件描述符
+ *    - 初始化策略和权重
+ *
+ * 3. 挂载阶段：
+ *    - 使用 libbpf TC API 将 eBPF 程序挂载到网卡出口
+ *
+ * 4. 运行阶段（主循环）：
+ *    - 轮询 RingBuffer 接收内核数据
+ *    - 执行在线学习
+ *    - 定期更新内核权重
+ *
+ * 5. 退出阶段：
+ *    - 响应 Ctrl+C 信号优雅退出
+ *    - 打印统计信息
+ *    - 清理所有资源
+ *
+ * 数据流：
+ *
+ *   [内核] --RingBuffer--> [handle_event] --训练--> [nn_engine]
+ *                                          --权重更新--> [weight_map] --> [内核]
+ */

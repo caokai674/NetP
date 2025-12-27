@@ -1,28 +1,27 @@
 /*
- * NetPredictor V-Max+: Industrial-Grade Network Intelligence System
- * 工业级网络神经系统 - 混合动力学智能引擎
+ * NetPredictor V-Max+: 基于内核态边缘智能的网络拥塞预判系统
  *
- * This program is free software: you can redistribute it and/or modify
- * it under the terms of the GNU Affero General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
+ * 本程序是 NetPredictor 项目的核心组件，运行在 Linux 内核的 eBPF 虚拟机中。
+ * 它实现了一个完整的网络拥塞预测与主动补偿系统，包含以下核心功能：
+ *
+ *   1. 多流并发追踪 - 使用 Hash Map 为每条网络连接维护独立状态
+ *   2. 双协议支持   - 同时处理 TCP（白盒模式）和 UDP（黑盒模式）流量
+ *   3. 真实反馈机制 - 通过 TCP 重传计数器获取真实丢包事件作为训练标签
+ *   4. 动力学特征   - 采用三线 EMA 系统提取位置、速度、加速度特征
+ *   5. 机械门控     - 稳态时跳过 AI 推理，90% 以上的包走快速路径
+ *   6. 神经弹性控制 - EWMA 阻尼滤波 + 连续流形映射，防止系统震荡
+ *
+ * 技术亮点：
+ *   - 定点数神经网络：内核不支持浮点运算，使用 Int16 量化 + 移位运算
+ *   - 零拷贝数据路径：直接指针访问包头，避免 bpf_skb_load_bytes 开销
+ *   - 控制面与数据面分离：高性能内核态执行 + 智能用户态决策
+ *
+ * 许可证: GNU Affero General Public License v3.0 或更高版本
  */
 
-// ============================================================================
-// src/bpf/core.bpf.c
-// 文件功能: eBPF内核态程序 - 多流并发预测引擎
-//
-// NetPredictor V-Max+ 版本特性:
-// 1. Hash Map 多流并发 - 每条流独立追踪
-// 2. 手动包头解析 - 支持 TCP/UDP 双模
-// 3. ACK 真实反馈 - 基于重传计数器的 Ground Truth
-// 4. BBR Pacing Rate - 物理带宽容量感知 (5维引擎)
-// 5. 全局拥塞共享 - TCP探测结果供UDP参考 ★ Omega特性
-// 6. 三线 EMA 系统 - 动力学特征提取 ★ V-Max+ 特性
-// 7. 机械门控 - 90%+ 包走快速路径 ★ V-Max+ 特性
-// 8. 相空间分析 - 区分周期震荡/路由切换/真实拥塞 ★ V-Max+ 特性
-// 9. 上报速率限制 - 防止高 PPS 下 RingBuffer 溢出 ★ V-Max+ 特性
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 头文件包含
+ * -------------------------------------------------------------------------- */
 
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
@@ -30,31 +29,62 @@
 #include <bpf/bpf_core_read.h>
 #include "../common.h"
 
-// ============================================================================
-// 编译器行为断言
-// ============================================================================
-// 神经网络推理中使用 >> 8 进行定点数缩放。C 标准规定有符号数右移是
-// "实现定义"的，但 Clang/LLVM（BPF 唯一的编译器）保证使用算术右移（SAR）。
-// 此断言确保编译环境符合预期，防止逻辑右移导致负数变成巨大正数。
+/* --------------------------------------------------------------------------
+ * 编译器行为断言
+ * --------------------------------------------------------------------------
+ *
+ * 神经网络推理中大量使用 >> 8 进行定点数缩放。根据 C 语言标准，有符号整数
+ * 的右移行为是"实现定义"的，可能是算术右移（保留符号位）或逻辑右移（补零）。
+ *
+ * 对于负数，两种行为的结果完全不同：
+ *   算术右移: -256 >> 8 = -1  (正确，保留负号)
+ *   逻辑右移: -256 >> 8 = 16777215  (错误，变成巨大正数)
+ *
+ * Clang/LLVM（eBPF 唯一支持的编译器）保证使用算术右移。此断言在编译时
+ * 验证这一假设，如果编译环境不符合预期，编译将失败。
+ */
 _Static_assert((-1 >> 1) == -1, "Arithmetic right shift required for signed integers");
 
-// ============================================================================
-// 常量定义
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 协议常量定义
+ * -------------------------------------------------------------------------- */
 
-#define TC_ACT_OK    0
-#define ETH_P_IP     0x0800
-#define IPPROTO_TCP  6
-#define IPPROTO_UDP  17
+#define TC_ACT_OK    0       /* TC 动作：正常放行数据包 */
+#define ETH_P_IP     0x0800  /* 以太网类型：IPv4 协议 */
+#define IPPROTO_TCP  6       /* IP 协议号：TCP */
+#define IPPROTO_UDP  17      /* IP 协议号：UDP */
 
-// IP 校验和在 skb 中的偏移: Ethernet(14) + IP header checksum offset(10)
+/*
+ * IP 校验和字段在 skb 中的偏移量
+ * 计算方式：以太网头(14字节) + IP头中校验和字段的偏移(10字节) = 24
+ * 当修改 TOS 字段时，需要增量更新此校验和以保持数据包有效性
+ */
 #define IP_CSUM_OFFSET  24
 
-// ============================================================================
-// BPF Map 定义
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * BPF Map 定义
+ * --------------------------------------------------------------------------
+ *
+ * BPF Map 是内核态与用户态之间共享数据的核心机制。不同类型的 Map 适用于
+ * 不同的场景：
+ *
+ *   - ARRAY: 固定大小数组，O(1) 访问，适合配置和权重存储
+ *   - HASH:  哈希表，支持动态增删，适合多流状态追踪
+ *   - RINGBUF: 环形缓冲区，高效的内核到用户态单向数据传输
+ *   - PERCPU_ARRAY: 每个 CPU 核心独立的数组，避免缓存行竞争
+ */
 
-// Map 1: 策略配置表
+/*
+ * Map 1: 策略配置表
+ *
+ * 存储用户态下发的控制策略，包括：
+ *   - 是否启用 AI 预测
+ *   - 风险阈值设置
+ *   - 采样率配置
+ *   - 动作模式选择
+ *
+ * 用户态写入，内核态只读。
+ */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
@@ -62,25 +92,29 @@ struct {
     __type(value, struct control_policy);
 } policy_map SEC(".maps");
 
-// Map 2: 模型权重表
-//
-// 【并发读写分析】
-// 问题: 用户态 bpf_map_update_elem() 是 memcpy (~114 bytes)，非原子操作。
-//       内核 run_neural_inference() 顺序读取 w1→b1→w2→b2，理论上可能读到
-//       部分新、部分旧的权重。
-//
-// 风险评估: 极低
-//   1. 更新频率: 每 50 次训练才更新一次 (约每秒 1-2 次)
-//   2. 时间窗口: memcpy 114 bytes 耗时 < 100ns
-//   3. 碰撞概率: 必须恰好在此纳秒窗口内 BPF 程序读取，概率 < 0.001%
-//   4. 影响范围: 最多单次推理结果异常，不会崩溃，下一包恢复正常
-//
-// 可选修复方案 (如需更高可靠性):
-//   - 双缓冲: weight_map max_entries=2，用户态先写 inactive slot 再切 idx
-//   - bpf_spin_lock: 内核 >= 5.1 可在结构体中嵌入自旋锁
-//
-// 结论: 这是有意为之的性能优先设计。对于科创展示场景，当前实现已足够。
-//       生产环境如需更高可靠性，可实现双缓冲方案。
+/*
+ * Map 2: 神经网络权重表
+ *
+ * 存储量化后的神经网络参数，包括：
+ *   - w1[5][8]: 输入层到隐藏层的权重矩阵
+ *   - b1[8]:    隐藏层偏置向量
+ *   - w2[8][1]: 隐藏层到输出层的权重矩阵
+ *   - b2[1]:    输出层偏置
+ *
+ * 并发安全性分析：
+ *
+ * 用户态通过 bpf_map_update_elem() 更新权重时，底层是 memcpy 操作，
+ * 并非原子操作。理论上内核态推理时可能读到部分新、部分旧的权重。
+ *
+ * 但实际风险极低：
+ *   1. 更新频率低：每 50 次训练才同步一次，约每秒 1-2 次
+ *   2. 时间窗口小：114 字节的 memcpy 耗时不到 100 纳秒
+ *   3. 碰撞概率低：必须恰好在此纳秒窗口内执行推理，概率 < 0.001%
+ *   4. 影响可控：最多导致单次推理结果异常，下一个包立即恢复正常
+ *
+ * 如需更高可靠性，可采用双缓冲方案：将 max_entries 设为 2，用户态
+ * 先写入非活跃槽位，再原子切换索引。
+ */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
@@ -88,35 +122,66 @@ struct {
     __type(value, struct model_weights);
 } weight_map SEC(".maps");
 
-// Map 3: 环形缓冲区
+/*
+ * Map 3: 环形缓冲区 (Ring Buffer)
+ *
+ * 用于将训练样本从内核态高效传输到用户态。相比传统的 perf buffer，
+ * Ring Buffer 具有以下优势：
+ *   - 内存效率更高：所有 CPU 共享同一缓冲区
+ *   - 无数据丢失：支持背压机制
+ *   - 更低延迟：减少内存拷贝次数
+ *
+ * 容量设置为 64KB，可存储约 1000 个训练样本。
+ */
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, 1024 * 64);
 } rb SEC(".maps");
 
-// Map 4: 统计计数器
+/*
+ * Map 4: 统计计数器表
+ *
+ * 记录系统运行时的各项统计指标，用于性能监控和调试。
+ * 使用原子操作 __sync_fetch_and_add 保证多核环境下的计数准确性。
+ */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 32);  // 扩展以容纳 V-Max+ 新统计项
+    __uint(max_entries, 32);
     __type(key, u32);
     __type(value, u64);
 } stats_map SEC(".maps");
 
-#define STAT_PACKETS      0
-#define STAT_TCP_FLOWS    1
-#define STAT_UDP_FLOWS    2
-#define STAT_PREDICTED    3
-#define STAT_HIGH_RISK    4
-#define STAT_QOS_APPLIED  5
-#define STAT_REAL_LOSS    6  // 真实丢包计数
+/* 统计项索引定义 */
+#define STAT_PACKETS      0   /* 处理的总包数 */
+#define STAT_TCP_FLOWS    1   /* TCP 流计数 */
+#define STAT_UDP_FLOWS    2   /* UDP 流计数 */
+#define STAT_PREDICTED    3   /* 执行 AI 推理的次数 */
+#define STAT_HIGH_RISK    4   /* 高风险判定次数 */
+#define STAT_QOS_APPLIED  5   /* QoS 提权次数 */
+#define STAT_REAL_LOSS    6   /* 真实丢包检测次数 */
+#define STAT_CLONE_SENT   7   /* 克隆包发送次数 */
+#define STAT_CLONE_BLOCKED 8  /* 三层防线拦截次数 */
 
-// V-Max+ 机械门控统计项 (与 common.h 保持一致)
-// STAT_GATING_FAST_PATH = 20, STAT_GATING_SLOW_PATH = 21 定义在 common.h
+/* CPU 开销优化相关统计项 */
+#define STAT_FAST_PATH_SKIP   9   /* 快速路径跳过次数（已标记包）*/
+#define STAT_SMALL_PKT_SKIP   10  /* 小包跳过次数（ACK 等控制包）*/
+#define STAT_FULL_PATH_COUNT  11  /* 完整路径处理次数 */
 
-// ============================================================================
-// 【核心升级】Map 5: 多流 Hash Map
-// 支持 4096 条并发连接，每条流独立追踪
-// ============================================================================
+/*
+ * Map 5: 多流状态哈希表
+ *
+ * 这是系统的核心数据结构，使用五元组（源IP、目的IP、源端口、目的端口、协议）
+ * 作为键，为每条网络连接维护独立的状态上下文。
+ *
+ * 设计容量为 4096 条并发连接，足以覆盖大多数应用场景。当连接数超过上限时，
+ * 新连接将无法被追踪，但不会影响系统稳定性。
+ *
+ * 每条流的上下文包含：
+ *   - 三线 EMA 状态（快线、中线、慢线）
+ *   - 上次推理时间戳（用于自适应采样）
+ *   - 缓存的预测概率
+ *   - TCP 重传计数器快照
+ */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 4096);
@@ -124,13 +189,31 @@ struct {
     __type(value, struct flow_ctx);
 } flow_map SEC(".maps");
 
-// ============================================================================
-// 【修复】Map 6-8: 拆分后的全局状态 Map (解决多线程竞争问题)
-// 原 global_map 被拆分为三个独立的 Map，每个线程独占写入一个 Map
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * Map 6-8: 全局状态管理（控制面与数据面分离设计）
+ * --------------------------------------------------------------------------
+ *
+ * 在多线程环境下，如果用户态和内核态同时读写同一个 Map，会产生竞态条件。
+ * 为解决这个问题，我们将原来的单一 global_map 拆分为多个独立的 Map，
+ * 每个 Map 由特定的线程独占写入：
+ *
+ *   - probe_map:         ProbeManager 线程写入探测结果
+ *   - budget_config_map: 用户态主线程写入配额配置
+ *   - budget_status_map: 内核态 BPF 程序写入拥塞状态
+ *   - report_map:        内核态 BPF 程序写入上报统计
+ *
+ * 这种"单写多读"的设计模式避免了复杂的锁机制，同时保证了数据一致性。
+ */
 
-// Map 6: 探测上下文 (ProbeManager 线程独占写入)
-// 存储侧信道探测结果，供 UDP 流参考全局拥塞态势
+/*
+ * Map 6: 探测上下文表
+ *
+ * 存储侧信道探测的结果，供 UDP 流参考全局网络拥塞态势。
+ * 由用户态 ProbeManager 线程独占写入，内核态只读。
+ *
+ * UDP 协议没有 ACK 反馈机制，无法直接感知丢包。通过读取此 Map 中的
+ * TCP 探测结果，UDP 流可以间接获得网络拥塞信息。
+ */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
@@ -138,14 +221,16 @@ struct {
     __type(value, struct probe_ctx);
 } probe_map SEC(".maps");
 
-// ============================================================================
-// 竞态条件修复：将 budget_map 拆分为两个独立 Map
-// 问题根源：用户态和内核态同时读写导致 ecn_trigger_ts 被覆盖
-// 解决方案：控制面与数据面分离
-// ============================================================================
-
-// Map 7a: 预算配置 (Control Plane: 用户态写 -> 内核态读)
-// 用途: 用户态计算好配额后单向推送，内核只读
+/*
+ * Map 7a: 预算配置表（控制面）
+ *
+ * 存储用户态计算好的克隆配额配置，内核态只读取不修改。
+ * 这是典型的"控制面到数据面"单向数据流。
+ *
+ * 包含的配置项：
+ *   - clone_disabled:   是否禁用克隆（熔断状态）
+ *   - force_fuse_trip:  强制熔断标志
+ */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
@@ -153,8 +238,16 @@ struct {
     __type(value, struct budget_config);
 } budget_config_map SEC(".maps");
 
-// Map 7b: 预算状态 (Data Plane: 内核态写 -> 用户态读)
-// 用途: 内核原子更新拥塞状态，用户态只读取用于统计
+/*
+ * Map 7b: 预算状态表（数据面）
+ *
+ * 存储内核态实时更新的拥塞状态，用户态只读取用于统计和监控。
+ * 这是典型的"数据面到控制面"单向数据流。
+ *
+ * 包含的状态项：
+ *   - ecn_trigger_ts:  ECN 信号触发时间戳
+ *   - last_clone_ts:   上次克隆时间戳
+ */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
@@ -162,8 +255,16 @@ struct {
     __type(value, struct budget_status);
 } budget_status_map SEC(".maps");
 
-// Map 8: 上报速率限制上下文 (内核 BPF 独占写入)
-// 控制 RingBuffer 上报速率，防止高 PPS 下溢出
+/*
+ * Map 8: 上报速率限制表
+ *
+ * 控制训练样本的上报速率，防止高 PPS（每秒包数）场景下 Ring Buffer 溢出。
+ * 由内核态 BPF 程序独占写入。
+ *
+ * 在高速网络环境下，每秒可能处理数十万个数据包。如果每个包都上报训练样本，
+ * 会导致 Ring Buffer 溢出和用户态处理不过来。通过速率限制，将上报频率
+ * 控制在合理范围内（默认每秒最多 10000 个样本）。
+ */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
@@ -171,8 +272,13 @@ struct {
     __type(value, struct report_ctx);
 } report_map SEC(".maps");
 
-// 【废弃】保留 global_map 用于向后兼容，但不再使用
-// 新代码应使用 probe_map / budget_config_map / budget_status_map / report_map
+/*
+ * Map 9: 全局上下文表（已废弃，保留用于向后兼容）
+ *
+ * 这是早期版本使用的单一全局状态 Map。由于存在多线程竞态问题，
+ * 已被拆分为 probe_map、budget_config_map、budget_status_map 和 report_map。
+ * 新代码不应使用此 Map。
+ */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
@@ -180,60 +286,52 @@ struct {
     __type(value, struct global_ctx);
 } global_map SEC(".maps");
 
-// ============================================================================
-// 【P8修复】ctrl_map 已删除
-// smooth_risk 已移至 flow_ctx，实现真正的 Per-Flow 控制
-// ============================================================================
-
-// ============================================================================
-// 【V-Max+特性】Map 7: Per-CPU 克隆配额 (避免缓存抖动)
-// 每个 CPU 核心独立的克隆配额，消除跨 CPU 锁竞争
-// ============================================================================
+/*
+ * Map 10: Per-CPU 克隆配额表
+ *
+ * 为每个 CPU 核心维护独立的克隆配额，避免跨核缓存行竞争（False Sharing）。
+ *
+ * 在多核系统中，如果多个 CPU 同时修改同一个变量，会导致缓存行在各核心之间
+ * 频繁同步，严重影响性能。使用 PERCPU_ARRAY 类型，每个核心操作自己的副本，
+ * 完全消除了锁竞争。
+ *
+ * 配额由用户态定时重置（每 100ms），内核态在执行克隆时扣减。
+ */
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, 1);
     __type(key, u32);
-    __type(value, u64);  // 每个 CPU 的克隆配额 (字节)
+    __type(value, u64);
 } clone_budget_percpu SEC(".maps");
 
-// 新增统计项
-#define STAT_CLONE_SENT   7  // 克隆包发送计数
-#define STAT_CLONE_BLOCKED 8 // 三层防线拦截计数
+/* --------------------------------------------------------------------------
+ * 辅助函数
+ * -------------------------------------------------------------------------- */
 
-// CPU 开销优化统计项 (快速路径)
-#define STAT_FAST_PATH_SKIP   9   // 快速路径跳过计数 (已标记包)
-#define STAT_SMALL_PKT_SKIP   10  // 小包跳过计数 (ACK等)
-#define STAT_FULL_PATH_COUNT  11  // 完整路径处理计数
-
-// ============================================================================
-// 辅助函数
-// ============================================================================
-
-// ReLU 激活函数 (备用，当前使用 Leaky ReLU)
-// static __always_inline int relu(int x) {
-//     return x > 0 ? x : 0;
-// }
-
+/*
+ * sigmoid_approx - Sigmoid 激活函数的查表近似实现
+ * @x: 输入值，有效范围 [-2048, 2048]
+ *
+ * 返回值：0-100 的整数，表示概率百分比
+ *
+ * Sigmoid 函数 σ(x) = 1/(1+e^(-x)) 是神经网络中常用的激活函数，
+ * 它将任意实数映射到 (0, 1) 区间，非常适合表示概率。
+ *
+ * 由于 eBPF 内核环境不支持浮点运算，我们使用查找表（LUT）+ 线性插值
+ * 的方式近似计算 Sigmoid：
+ *
+ *   1. 预计算 65 个采样点的 Sigmoid 值，存储在静态数组中
+ *   2. 运行时根据输入值定位到相邻的两个采样点
+ *   3. 使用线性插值计算最终结果
+ *
+ * 技术参数：
+ *   - 采样点数：65（覆盖 [-2048, 2048] 区间）
+ *   - 采样间隔：64（使用移位运算快速计算索引）
+ *   - 输出范围：[0, 100]（整数百分比）
+ *   - 最大插值误差：< 0.5%
+ */
 static __always_inline int sigmoid_approx(int x) {
-    /*
-     * Sigmoid 查表法 - 65 节点覆盖 [-2048, 2048]，线性插值
-     * 由 tools/generate_sigmoid_lut.py v2.0 自动生成
-     *
-     * 改进点:
-     *   1. 输出范围 [0, 100]，消除系统性偏差
-     *   2. 65 节点，间隔 64，中心区域精度翻倍
-     *   3. 与 common.h SCALE_FACTOR=256 保持一致
-     *
-     * 覆盖范围:
-     *   - linear_out = ±2048 → sigmoid(±8.0)
-     *   - 完整覆盖 sigmoid 有效区间
-     *
-     * 表间距: 64 = 2^6，使用移位运算实现高效索引
-     * 输出范围: [0, 100]，允许极端值
-     * 最大插值误差: < 0.5%
-     */
-
-    // 预计算的 Sigmoid 查找表 (65 节点)
+    /* 预计算的 Sigmoid 查找表（65 个采样点）*/
     static const __u8 sigmoid_lut[65] = {
           0,   0,   0,   0,   0,   0,   0,   0,
           0,   0,   0,   1,   1,   1,   1,   1,
@@ -246,171 +344,157 @@ static __always_inline int sigmoid_approx(int x) {
         100
     };
 
-    // 饱和区域快速返回 (允许 0 和 100)
+    /* 饱和区域快速返回：超出有效范围直接返回边界值 */
     if (x <= -2048) return 0;
     if (x >= 2048) return 100;
 
-    // 将 x 从 [-2048, 2047] 映射到 [0, 4095]
+    /* 将输入从 [-2048, 2047] 映射到 [0, 4095] 的正数范围 */
     int x_shifted = x + 2048;
 
-    // 计算表索引和插值因子
-    // 间隔 = 64 = 2^6
-    int idx = x_shifted >> 6;      // 范围 [0, 63]
-    int frac = x_shifted & 0x3F;   // 范围 [0, 63]
+    /*
+     * 计算查找表索引和插值因子
+     * 采样间隔为 64 = 2^6，使用移位运算替代除法
+     */
+    int idx = x_shifted >> 6;      /* 主索引，范围 [0, 63] */
+    int frac = x_shifted & 0x3F;   /* 插值因子，范围 [0, 63] */
 
-    // 显式边界检查 (满足 BPF 验证器的静态分析要求)
+    /* BPF 验证器要求显式边界检查 */
     if (idx < 0) idx = 0;
     if (idx > 63) idx = 63;
 
-    // 线性插值: result = v0 + (v1 - v0) * frac / 64
+    /* 线性插值：result = v0 + (v1 - v0) * frac / 64 */
     int v0 = sigmoid_lut[idx];
     int v1 = sigmoid_lut[idx + 1];
 
     return v0 + (((v1 - v0) * frac) >> 6);
 }
 
+/*
+ * update_stat - 原子更新统计计数器
+ * @idx: 统计项索引（参见 STAT_* 宏定义）
+ *
+ * 使用 GCC 内置的原子操作 __sync_fetch_and_add，保证在多核环境下
+ * 计数的准确性。即使多个 CPU 同时更新同一个计数器，也不会丢失计数。
+ */
 static __always_inline void update_stat(u32 idx) {
     u64 *val = bpf_map_lookup_elem(&stats_map, &idx);
     if (val) __sync_fetch_and_add(val, 1);
 }
 
-// ============================================================================
-// 【已废弃】update_tos_safe - 会覆盖 ECN 位，已被 update_dscp_safe 替代
-// ============================================================================
-// static __always_inline int update_tos_safe(struct __sk_buff *skb, __u8 new_tos) {
-//     // 1. 读取旧的 TOS 值
-//     __u8 old_tos = 0;
-//     if (bpf_skb_load_bytes(skb, 15, &old_tos, sizeof(old_tos)) != 0)
-//         return -1;
-//
-//     // 2. 如果相同则跳过 (优化)
-//     if (old_tos == new_tos)
-//         return 0;
-//
-//     // 3. 写入新的 TOS 值
-//     if (bpf_skb_store_bytes(skb, 15, &new_tos, sizeof(__u8), 0) != 0)
-//         return -1;
-//
-//     // 4. 增量更新 IP 校验和
-//     bpf_l3_csum_replace(skb, IP_CSUM_OFFSET,
-//                         bpf_htons(old_tos), bpf_htons(new_tos), 2);
-//
-//     return 0;
-// }
-
-// ============================================================================
-// 【P7修复】安全更新 DSCP 字段，保留 ECN 位
-// 问题: 直接写入 DSCP 值会覆盖 ECN 低2位，导致 ECN 逻辑失效
-// 解决: new_tos = (old_tos & 0x03) | (dscp & 0xFC)
-// ============================================================================
+/*
+ * update_dscp_safe - 安全更新 IP 头部的 DSCP 字段
+ * @skb: 数据包缓冲区指针
+ * @dscp: 新的 DSCP 值（高 6 位有效）
+ *
+ * 返回值：0 表示成功，-1 表示失败
+ *
+ * IP 头部的 TOS（Type of Service）字段共 8 位，其中：
+ *   - 高 6 位：DSCP（Differentiated Services Code Point），用于 QoS 分类
+ *   - 低 2 位：ECN（Explicit Congestion Notification），用于拥塞通知
+ *
+ * 本函数只修改 DSCP 部分，保留 ECN 位不变。这很重要，因为 ECN 位由
+ * TCP 协议栈管理，如果被意外覆盖会破坏拥塞控制机制。
+ *
+ * 修改 TOS 字段后，必须增量更新 IP 校验和以保持数据包有效性。
+ */
 static __always_inline int update_dscp_safe(struct __sk_buff *skb, __u8 dscp) {
-    // 1. 读取旧的 TOS 值
+    /* 步骤1：读取当前 TOS 值 */
     __u8 old_tos = 0;
     if (bpf_skb_load_bytes(skb, 15, &old_tos, sizeof(old_tos)) != 0)
         return -1;
 
-    // 2. 合并: 保留 ECN (低2位) + 新 DSCP (高6位)
+    /* 步骤2：合并新 DSCP 和原有 ECN 位 */
     __u8 new_tos = (old_tos & 0x03) | (dscp & 0xFC);
 
-    // 3. 如果相同则跳过 (优化)
+    /* 步骤3：如果值未变化则跳过写入（性能优化）*/
     if (old_tos == new_tos)
         return 0;
 
-    // 4. 写入新的 TOS 值
+    /* 步骤4：写入新的 TOS 值 */
     if (bpf_skb_store_bytes(skb, 15, &new_tos, sizeof(__u8), 0) != 0)
         return -1;
 
-    // 5. 增量更新 IP 校验和
+    /* 步骤5：增量更新 IP 校验和 */
     bpf_l3_csum_replace(skb, IP_CSUM_OFFSET,
                         bpf_htons(old_tos), bpf_htons(new_tos), 2);
 
     return 0;
 }
 
-// ============================================================================
-// 【V-Max+特性】三层防线检查函数
-// 防拥塞崩溃三道防线：熔断 → 时间状态机 → 配额检查
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 三层防线检查函数
+ * --------------------------------------------------------------------------
+ *
+ * 为防止克隆机制在网络拥塞时"火上浇油"，系统设计了三层安全防线：
+ *
+ *   第三层（最高优先级）：熔断机制
+ *     当检测到重传率异常（> 50次/秒）时，立即禁用所有克隆操作 10 秒。
+ *     这是最后的安全阀，防止系统在极端情况下加剧网络拥塞。
+ *
+ *   第二层：时间状态机
+ *     ECN 信号发出后，必须等待 5ms 冷却期才能执行克隆。
+ *     这给 TCP 发送方一个"预警窗口"来主动降速，体现了"先警告后行动"的原则。
+ *
+ *   第一层：配额控制
+ *     每个 CPU 核心有独立的克隆配额，配额耗尽时降级为仅 DSCP 提权。
+ *     配额由用户态定时重置，实现了平滑的流量控制。
+ */
 
-/**
+/*
  * check_clone_allowed - 三层防线克隆许可检查
- * @b_ctx: 预算上下文 (包含熔断标志和ECN时间戳)
- * @pkt_len: 当前数据包长度 (用于配额扣减)
+ * @pkt_len: 当前数据包长度（用于配额扣减）
  *
- * 返回值：
- *   1 = 允许克隆
- *   0 = 不允许克隆 (应降级为仅DSCP提权)
+ * 返回值：1 表示允许克隆，0 表示不允许（应降级为仅 DSCP 提权）
  *
- * 三层防线逻辑：
- *   Layer 3 (最高优先级): 熔断检查 - 重传率过高时紧急禁用
- *   Layer 2: 时间状态机 - ECN 必须先于克隆 5ms
- *   Layer 1: 配额检查 - Per-CPU 配额控制总克隆量
+ * 此函数按优先级依次检查三层防线，任一层拒绝则立即返回。
+ * 使用 __attribute__((noinline)) 防止内联，减少主函数的指令数量。
  */
 static __attribute__((noinline)) int check_clone_allowed(u32 pkt_len) {
     u64 now = bpf_ktime_get_ns();
     u32 zero = 0;
 
-    // ========================================================================
-    // 从两个独立的 Map 读取配置和状态 (消除竞态条件)
-    // ========================================================================
+    /* 从两个独立的 Map 读取配置和状态（控制面与数据面分离）*/
     struct budget_config *config = bpf_map_lookup_elem(&budget_config_map, &zero);
     struct budget_status *status = bpf_map_lookup_elem(&budget_status_map, &zero);
 
     if (!config || !status) {
         update_stat(STAT_CLONE_BLOCKED);
-        return 0;  // Map 查找失败，禁止克隆
+        return 0;
     }
 
-    // ========================================================================
-    // Layer 3: 熔断检查 (Fuse Check) - 最高优先级
-    // 当重传率异常时，用户态会设置此标志，立即禁用所有克隆
-    // ========================================================================
+    /* 第三层防线：熔断检查 */
     if (config->clone_disabled || config->force_fuse_trip) {
         update_stat(STAT_CLONE_BLOCKED);
-        return 0;  // 熔断生效，不允许克隆
+        return 0;
     }
 
-    // ========================================================================
-    // Layer 2: 时间状态机 (ECN Before Clone)
-    // ECN 信号发出后，必须等待 5ms 才能执行克隆
-    // 这给 TCP 发送方一个"预警窗口"来主动降速
-    // ========================================================================
+    /* 第二层防线：ECN 冷却期检查 */
     if (status->ecn_trigger_ts > 0) {
-        // ECN 已触发，检查是否过了冷却期
         if (now < status->ecn_trigger_ts + ECN_TO_CLONE_DELAY_NS) {
             update_stat(STAT_CLONE_BLOCKED);
-            return 0;  // 还在冷却期，不允许克隆
+            return 0;
         }
-        // 冷却期已过，重置时间戳 (内核态安全写入 status Map)
-        status->ecn_trigger_ts = 0;
+        status->ecn_trigger_ts = 0;  /* 冷却期已过，重置时间戳 */
     }
 
-    // ========================================================================
-    // Layer 1: Per-CPU 配额检查 (Clone Budget)
-    // 每个 CPU 有独立配额，避免跨核缓存抖动
-    // 配额由用户态定时重置 (每 100ms)
-    // ========================================================================
+    /* 第一层防线：Per-CPU 配额检查 */
     u64 *budget = bpf_map_lookup_elem(&clone_budget_percpu, &zero);
     if (!budget || *budget < pkt_len) {
         update_stat(STAT_CLONE_BLOCKED);
-        return 0;  // 配额不足，降级为仅 DSCP
+        return 0;
     }
 
-    // 扣减配额 (Per-CPU，无锁竞争)
-    *budget -= pkt_len;
+    *budget -= pkt_len;              /* 扣减配额 */
+    status->last_clone_ts = now;     /* 记录克隆时间戳 */
 
-    // 记录克隆时间戳 (用于统计)
-    status->last_clone_ts = now;
-
-    return 1;  // 所有检查通过，允许克隆
+    return 1;  /* 所有检查通过 */
 }
 
-/**
+/*
  * trigger_ecn_with_timestamp - 触发 ECN 并记录时间戳
- * @b_ctx: 预算上下文
  *
- * 在设置 ECN CE 标记的同时，记录触发时间戳。
- * 后续的克隆操作需要等待 ECN_TO_CLONE_DELAY_NS 才能执行。
+ * 在设置 ECN CE 标记的同时，记录触发时间戳。后续的克隆操作需要等待
+ * ECN_TO_CLONE_DELAY_NS（5ms）才能执行，给 TCP 发送方预警窗口。
  */
 static __always_inline void trigger_ecn_with_timestamp(void) {
     u32 zero = 0;
@@ -420,111 +504,130 @@ static __always_inline void trigger_ecn_with_timestamp(void) {
     }
 }
 
-// ============================================================================
-// 【BPF-to-BPF】神经网络推理函数 (使用 bpf_loop 避免验证器状态爆炸)
-// 目的: 使用 bpf_loop (Kernel 5.17+) 替代 for 循环，避免指令数爆炸
-// 原理: bpf_loop 让验证器以 O(1) 复杂度验证循环，而非展开所有迭代
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 神经网络推理函数
+ * --------------------------------------------------------------------------
+ *
+ * 本节实现了一个 3 层全连接神经网络（MLP）的前向推理：
+ *
+ *   输入层（5 维）→ 隐藏层（8 维，ReLU 激活）→ 输出层（1 维，Sigmoid 激活）
+ *
+ * 技术挑战与解决方案：
+ *
+ *   1. 浮点运算限制
+ *      eBPF 内核环境不支持浮点运算。我们使用 Int16 定点数量化技术，
+ *      将所有权重和偏置乘以缩放因子 256，用整数移位运算替代浮点乘除。
+ *
+ *   2. BPF 验证器限制
+ *      BPF 验证器会静态分析所有可能的执行路径。传统的 for 循环会被展开，
+ *      导致指令数和状态数爆炸。我们使用 bpf_loop（Linux 5.17+）替代，
+ *      让验证器以 O(1) 复杂度验证循环。
+ *
+ *   3. 整数溢出风险
+ *      神经网络计算涉及大量乘法累加，中间结果可能超出 int32 范围。
+ *      我们使用 s64（64 位有符号整数）作为累加器，最后安全截断。
+ */
 
-// 神经网络推理上下文 (用于 bpf_loop 回调函数之间传递状态)
+/*
+ * 神经网络推理上下文结构
+ * 用于在 bpf_loop 回调函数之间传递状态
+ */
 struct nn_loop_ctx {
-    int input[INPUT_DIM];       // 5维输入特征
-    struct model_weights *w;    // 模型权重指针
-    int hidden[HIDDEN_DIM];     // 隐藏层输出 (8维)
-    s64 linear_out;             // 输出层线性值 (s64 防止累加溢出)
+    int input[INPUT_DIM];       /* 5 维输入特征 */
+    struct model_weights *w;    /* 模型权重指针 */
+    int hidden[HIDDEN_DIM];     /* 隐藏层输出（8 维）*/
+    s64 linear_out;             /* 输出层线性值（使用 s64 防止累加溢出）*/
 };
 
-/**
- * hidden_layer_cb - 隐藏层计算回调 (bpf_loop 调用)
- * @h: 当前神经元索引 (0 ~ HIDDEN_DIM-1)
+/*
+ * hidden_layer_cb - 隐藏层计算回调函数
+ * @h: 当前神经元索引（0 到 HIDDEN_DIM-1）
  * @ctx: 推理上下文指针
  *
- * 计算: hidden[h] = ReLU(sum(input[i] * w1[i][h]) + b1[h])
+ * 返回值：0 继续循环，1 停止循环
+ *
+ * 计算公式：hidden[h] = ReLU(Σ(input[i] × w1[i][h]) + b1[h])
+ *
+ * 由于 INPUT_DIM=5 较小，内部循环采用手动展开而非嵌套 bpf_loop，
+ * 这样可以减少函数调用开销。
  */
 static long hidden_layer_cb(u32 h, void *ctx) {
     struct nn_loop_ctx *nn = ctx;
 
-    // 边界检查 (BPF 验证器要求)
-    if (h >= HIDDEN_DIM) return 1;  // 返回1停止循环
+    if (h >= HIDDEN_DIM) return 1;
 
-    // ★ 溢出修复: 使用 s64 中间变量
-    // 问题: input (int16 range) × w1 (short) 可达 1.07e9
-    //       5 项累加后 hidden[h] 可达 2.1e7
-    //       输出层 2.1e7 × w2 = 6.9e11 > INT32_MAX
-    // 解决: 全程使用 s64，最后安全截断
+    /* 使用 s64 累加器防止溢出 */
     s64 sum = (s64)nn->w->b1[h];
 
-    // 手动展开 INPUT_DIM=5 的内部循环 (避免嵌套 bpf_loop)
+    /* 手动展开 5 维输入的内积计算 */
     sum += ((s64)nn->input[0] * nn->w->w1[0][h]) >> 8;
     sum += ((s64)nn->input[1] * nn->w->w1[1][h]) >> 8;
     sum += ((s64)nn->input[2] * nn->w->w1[2][h]) >> 8;
     sum += ((s64)nn->input[3] * nn->w->w1[3][h]) >> 8;
     sum += ((s64)nn->input[4] * nn->w->w1[4][h]) >> 8;
 
-    // ReLU 激活 + 安全钳位
+    /* ReLU 激活：负值置零，正值钳位防止极端情况 */
     if (sum < 0) sum = 0;
-    if (sum > 0x7FFFFFFF) sum = 0x7FFFFFFF;  // INT_MAX, 防止极端情况
+    if (sum > 0x7FFFFFFF) sum = 0x7FFFFFFF;
 
     nn->hidden[h] = (int)sum;
-    return 0;  // 返回0继续循环
+    return 0;
 }
 
-/**
- * output_layer_cb - 输出层计算回调 (bpf_loop 调用)
- * @h: 当前隐藏神经元索引 (0 ~ HIDDEN_DIM-1)
+/*
+ * output_layer_cb - 输出层计算回调函数
+ * @h: 当前隐藏神经元索引（0 到 HIDDEN_DIM-1）
  * @ctx: 推理上下文指针
  *
- * 累加: linear_out += hidden[h] * w2[h][0]
+ * 返回值：0 继续循环，1 停止循环
+ *
+ * 累加公式：linear_out += hidden[h] × w2[h][0]
  */
 static long output_layer_cb(u32 h, void *ctx) {
     struct nn_loop_ctx *nn = ctx;
 
     if (h >= HIDDEN_DIM) return 1;
 
-    // hidden[h] × w2 使用 s64 避免溢出
-    // hidden[h] 可达 INT_MAX, w2 可达 32767
-    // 乘积 >> 8 后仍可能超 INT_MAX，故直接累加到 s64
+    /* 使用 s64 避免乘法溢出 */
     s64 term = ((s64)nn->hidden[h] * nn->w->w2[h][0]) >> 8;
-
-    // s64 累加，无截断
     nn->linear_out += term;
     return 0;
 }
 
-/**
+/*
  * run_neural_inference - 执行神经网络前向推理
- * @input: 5维输入特征数组
+ * @input: 5 维输入特征数组
  * @w: 模型权重指针
  *
- * 返回值：0-100 的风险概率 (经过 sigmoid 近似)
+ * 返回值：0-100 的风险概率（经过 Sigmoid 激活）
  *
- * 实现: 使用 bpf_loop (Kernel 5.17+) 替代 for 循环
- * 优势: 验证器复杂度从 O(迭代次数^路径数) 降至 O(1)
+ * 使用 bpf_loop 替代传统 for 循环，将验证器复杂度从 O(迭代次数^路径数)
+ * 降至 O(1)，解决了 eBPF 程序指令数限制问题。
  */
 static __attribute__((noinline))
 int run_neural_inference(int *input, struct model_weights *w) {
     struct nn_loop_ctx ctx = {
         .w = w,
-        .linear_out = w->b2[0]  // 初始化为输出层偏置
+        .linear_out = w->b2[0]  /* 初始化为输出层偏置 */
     };
 
-    // 手动复制输入 (避免循环)
+    /* 复制输入特征 */
     ctx.input[0] = input[0];
     ctx.input[1] = input[1];
     ctx.input[2] = input[2];
     ctx.input[3] = input[3];
     ctx.input[4] = input[4];
 
-    // 初始化 hidden 数组为 0
+    /* 初始化隐藏层输出为零 */
     __builtin_memset(ctx.hidden, 0, sizeof(ctx.hidden));
 
-    // 使用 bpf_loop 计算隐藏层 (替代 for 循环)
+    /* 计算隐藏层 */
     bpf_loop(HIDDEN_DIM, hidden_layer_cb, &ctx, 0);
 
-    // 使用 bpf_loop 计算输出层
+    /* 计算输出层 */
     bpf_loop(HIDDEN_DIM, output_layer_cb, &ctx, 0);
 
-    // 夹紧到 sigmoid 有效范围，防止极端值
+    /* 钳位到 Sigmoid 有效范围 */
     s64 out = ctx.linear_out;
     if (out > 2048) out = 2048;
     if (out < -2048) out = -2048;
@@ -532,26 +635,43 @@ int run_neural_inference(int *input, struct model_weights *w) {
     return sigmoid_approx((int)out);
 }
 
-// ============================================================================
-// 主处理函数
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 主处理函数
+ * --------------------------------------------------------------------------
+ *
+ * net_predictor 是整个系统的入口点，挂载在 Linux TC（Traffic Control）子系统上，
+ * 对每个出站数据包执行以下处理流程：
+ *
+ *   1. 快速路径检查 - 在任何 Map 查找之前过滤不需要处理的包
+ *   2. 包头解析     - 提取五元组构建流标识
+ *   3. 流上下文管理 - 获取或创建该流的状态上下文
+ *   4. 特征工程     - 提取 TCP/UDP 特征，计算三线 EMA
+ *   5. 机械门控     - 判断是否需要执行 AI 推理
+ *   6. 神经网络推理 - 预测丢包风险概率
+ *   7. 神经弹性控制 - EWMA 滤波 + 分级响应
+ *   8. 数据上报     - 将训练样本发送到用户态
+ */
 SEC("tc")
 int net_predictor(struct __sk_buff *skb) {
     void *data_end = (void *)(long)skb->data_end;
     void *data = (void *)(long)skb->data;
     u32 zero = 0;
 
-    // ========================================================================
-    // 快速路径: 极低开销检查 (在任何 Map 查找之前)
-    // 目标: 90%+ 的包在此处直接放行，CPU 开销可忽略不计
-    // ========================================================================
+    /*
+     * 步骤 1：快速路径检查
+     *
+     * 在执行任何 Map 查找之前，先用极低开销的检查过滤掉不需要处理的包。
+     * 目标是让 90% 以上的包在此处直接放行，CPU 开销可忽略不计。
+     *
+     * 使用直接指针访问包头，比 bpf_skb_load_bytes 更快（零拷贝）。
+     */
 
-    // 边界检查 (直接指针访问，比 bpf_skb_load_bytes 更快)
+    /* 边界检查：确保以太网头在有效范围内 */
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
         return TC_ACT_OK;
 
-    // 检查1: 非 IPv4 快速放行
+    /* 检查 1：非 IPv4 协议直接放行 */
     if (eth->h_proto != bpf_htons(ETH_P_IP))
         return TC_ACT_OK;
 
@@ -559,40 +679,36 @@ int net_predictor(struct __sk_buff *skb) {
     if ((void *)(iph + 1) > data_end)
         return TC_ACT_OK;
 
-    // 检查2: 已处理的包直接放行 (通过 DSCP 判断)
-    // 直接指针访问，无需 bpf_skb_load_bytes，零拷贝数据路径
+    /* 检查 2：已处理的包直接放行（通过 DSCP 判断）*/
     __u8 tos = iph->tos;
-    if ((tos & 0xFC) >= 0xB8) {  // DSCP >= EF (已被我们标记过)
+    if ((tos & 0xFC) >= 0xB8) {
         update_stat(STAT_FAST_PATH_SKIP);
         return TC_ACT_OK;
     }
 
-    // 检查3: 小包跳过 (通常是 ACK、控制包)
-    // 这些包对拥塞预测价值不大，但数量巨大
+    /* 检查 3：小包跳过（通常是 ACK、控制包，对预测价值不大）*/
     if (skb->len < 100) {
         update_stat(STAT_SMALL_PKT_SKIP);
         return TC_ACT_OK;
     }
 
-    // 检查4: 非 TCP/UDP 直接放行
+    /* 检查 4：非 TCP/UDP 协议直接放行 */
     if (iph->protocol != IPPROTO_TCP && iph->protocol != IPPROTO_UDP)
         return TC_ACT_OK;
 
-    // ========================================================================
-    // 完整处理路径 (仅对需要处理的包执行)
-    // ========================================================================
+    /*
+     * 步骤 2：完整处理路径
+     * 通过快速路径检查的包进入此处，执行完整的预测和干预流程。
+     */
     update_stat(STAT_FULL_PATH_COUNT);
-
     update_stat(STAT_PACKETS);
 
-    // ========================================================================
-    // 步骤1: 获取策略和权重
-    // ========================================================================
+    /* 获取策略配置和模型权重 */
     struct control_policy *p = bpf_map_lookup_elem(&policy_map, &zero);
     struct model_weights *w = bpf_map_lookup_elem(&weight_map, &zero);
     if (!p || !w) return TC_ACT_OK;
 
-    // 处理默认值
+    /* 处理默认值 */
     int action_mode = p->action_mode;
     int threshold = p->threshold_high;
     int ai_enabled = p->enable_ai;
@@ -607,18 +723,17 @@ int net_predictor(struct __sk_buff *skb) {
         return TC_ACT_OK;
     }
 
-    // ========================================================================
-    // 步骤2: 包头解析 - 构建五元组 Flow Key
-    // 注意: eth 和 iph 已在快速路径中解析，直接复用
-    // ========================================================================
-
-    // 构建 Flow Key
+    /*
+     * 步骤 3：包头解析 - 构建五元组流标识
+     *
+     * 五元组（源IP、目的IP、源端口、目的端口、协议）是网络流的唯一标识。
+     * 以太网头和 IP 头已在快速路径中解析，这里只需解析传输层端口。
+     */
     struct flow_key fkey = {};
     fkey.saddr = iph->saddr;
     fkey.daddr = iph->daddr;
     fkey.proto = iph->protocol;
 
-    // 解析传输层端口
     u8 is_tcp = 0;
     if (iph->protocol == IPPROTO_TCP) {
         struct tcphdr *tcph = (void *)iph + (iph->ihl * 4);
@@ -636,25 +751,27 @@ int net_predictor(struct __sk_buff *skb) {
         fkey.dport = udph->dest;
         update_stat(STAT_UDP_FLOWS);
     } else {
-        // 不处理其他协议 (ICMP 等)
         return TC_ACT_OK;
     }
 
-    // ========================================================================
-    // 步骤3: 获取/创建流上下文 (Per-Flow Context)
-    // ========================================================================
+    /*
+     * 步骤 4：获取或创建流上下文
+     *
+     * 每条网络流都有独立的状态上下文，存储在 flow_map 中。
+     * 如果是新流，创建初始上下文；如果是已有流，获取其状态继续处理。
+     */
     struct flow_ctx *ctx = bpf_map_lookup_elem(&flow_map, &fkey);
     u64 now = bpf_ktime_get_ns();
 
     if (!ctx) {
-        // 新流：创建上下文
+        /* 新流：创建并初始化上下文 */
         struct flow_ctx new_ctx = {};
         new_ctx.last_ts = now;
         new_ctx.init_done = 0;
-        new_ctx.last_inference_ts = 0;  // V-Max: 强制首次推理
-        new_ctx.cached_prob = 0;        // V-Max: 初始缓存
+        new_ctx.last_inference_ts = 0;
+        new_ctx.cached_prob = 0;
 
-        // TCP: 初始化重传计数器
+        /* TCP 流：初始化重传计数器快照 */
         if (is_tcp) {
             struct sock *sk = (struct sock *)skb->sk;
             if (sk) {
@@ -666,107 +783,110 @@ int net_predictor(struct __sk_buff *skb) {
         }
 
         bpf_map_update_elem(&flow_map, &fkey, &new_ctx, BPF_ANY);
-        return TC_ACT_OK;  // 第一个包只初始化，不预测
+        return TC_ACT_OK;  /* 第一个包只初始化，不预测 */
     }
 
-    // ========================================================================
-    // 步骤4: 特征工程 (TCP/UDP 双模引擎)
-    // ========================================================================
-
-    int raw_f1 = 0;      // Feature 1: Latency/Interval
-    int raw_f2 = 0;      // Feature 2: Load/Size
-    int raw_pacing = 0;  // Feature 5: Pacing Rate (BBR 带宽容量)
-    int ground_truth = -1;  // Ground Truth: 1=丢包, 0=正常, -1=未知
+    /*
+     * 步骤 5：特征工程（TCP/UDP 双模引擎）
+     *
+     * TCP 和 UDP 采用不同的特征提取策略：
+     *
+     * TCP 白盒模式：
+     *   - 直接读取内核协议栈内部状态（SRTT、CWND、Pacing Rate）
+     *   - 通过 total_retrans 计数器检测真实丢包事件
+     *   - 这些是"铁一般的物理事实"，可作为训练标签
+     *
+     * UDP 黑盒模式：
+     *   - 只能观察外部行为（包到达间隔、包大小）
+     *   - 无法直接感知丢包，需要依赖侧信道探测
+     *   - 训练时使用 TCP 探测结果作为"软标签"
+     */
+    int raw_f1 = 0;         /* 特征1：延迟/间隔 */
+    int raw_f2 = 0;         /* 特征2：负载/大小 */
+    int raw_pacing = 0;     /* 特征5：Pacing Rate（带宽容量）*/
+    int ground_truth = -1;  /* 真实标签：1=丢包, 0=正常, -1=未知 */
 
     if (is_tcp) {
-        // ----- TCP 白盒模式 -----
+        /* TCP 白盒模式：直接读取内核协议栈状态 */
         struct sock *sk = (struct sock *)skb->sk;
         if (!sk) return TC_ACT_OK;
 
-        // 使用 bpf_sk_fullsock 安全获取完整 socket 信息
         struct bpf_sock *bsk = bpf_sk_fullsock((struct bpf_sock *)sk);
         if (!bsk) return TC_ACT_OK;
 
-        // 检查连接状态 (使用 bpf_sock 的 state 字段)
-        if (bsk->state != 1)  // TCP_ESTABLISHED = 1
+        /* 只处理已建立连接的 TCP 流 */
+        if (bsk->state != 1)  /* TCP_ESTABLISHED = 1 */
             return TC_ACT_OK;
 
         struct tcp_sock *ts = bpf_skc_to_tcp_sock(sk);
         if (!ts) return TC_ACT_OK;
 
-        // 使用 bpf_tcp_sock 获取 TCP 统计信息 (避免对 sock_common 进行指针运算)
         struct bpf_tcp_sock *btsk = bpf_tcp_sock((struct bpf_sock *)sk);
         if (!btsk) return TC_ACT_OK;
 
-        // A. 物理特征提取 (从 bpf_tcp_sock 读取)
-        raw_f1 = btsk->srtt_us >> 3;  // SRTT (微秒)
-        raw_f2 = btsk->snd_cwnd;      // CWND
+        /* 提取物理特征 */
+        raw_f1 = btsk->srtt_us >> 3;  /* 平滑往返时延（微秒）*/
+        raw_f2 = btsk->snd_cwnd;      /* 拥塞窗口大小 */
 
-        // B. 【Ultimate核心】BBR Pacing Rate - 使用 rate_delivered * mss 估算
-        // rate_delivered: 单位时间内传输的包数
-        // mss_cache: 最大段大小 (字节)
-        // 估算吞吐量 = rate_delivered * mss (简化，忽略时间因子)
+        /* 估算 Pacing Rate（物理带宽容量）*/
         u64 pacing_rate_bps = (u64)btsk->rate_delivered * btsk->mss_cache;
-        raw_pacing = (int)(pacing_rate_bps >> 12);  // 缩放到合理范围
-        // 注意：不在此处钳位！让 log2 变换处理完整的动态范围
-        // 从 1Mbps 到 100Gbps 的带宽都能被正确区分
+        raw_pacing = (int)(pacing_rate_bps >> 12);
 
-        // C. 【核心】ACK 真实反馈 - 检测重传 (从 bpf_tcp_sock 读取)
+        /* 检测真实丢包：比较重传计数器 */
         u32 current_retrans = btsk->total_retrans;
         if (current_retrans > ctx->last_retrans) {
-            // !!! 发现真实丢包 !!!
-            ground_truth = 1;
+            ground_truth = 1;  /* 发现真实丢包 */
             ctx->last_retrans = current_retrans;
             update_stat(STAT_REAL_LOSS);
         } else {
-            ground_truth = 0;
+            ground_truth = 0;  /* 无丢包 */
         }
 
     } else {
-        // ----- UDP/QUIC 黑盒模式 -----
-        // A. 物理特征提取 (基于行为分析)
-        // ★ 防御性编程: 处理时间回拨 (NTP同步/VM快照恢复等场景)
+        /* UDP 黑盒模式：基于行为分析提取特征 */
+
+        /* 计算包到达间隔，处理时间回拨情况（NTP 同步等）*/
         u64 delta_ns;
         if (now >= ctx->last_ts) {
             delta_ns = now - ctx->last_ts;
         } else {
-            // 时间回拨: 使用最小有效值，让 EMA 保持稳定
-            delta_ns = 1000;  // 1 微秒
+            delta_ns = 1000;  /* 时间回拨时使用最小有效值 */
         }
-        if (delta_ns == 0) delta_ns = 1;  // 防止除零
+        if (delta_ns == 0) delta_ns = 1;
 
-        raw_f1 = (int)(delta_ns / 1000);  // 包到达间隔 (微秒)
-        raw_f2 = (int)skb->len;           // 包大小
-
-        // B. UDP 没有 Pacing Rate，设为 0
-        // 神经网络会学到：当 input[4]==0 时，忽略带宽判断
-        raw_pacing = 0;
-
-        // UDP 没有 ACK 反馈，标记为未知
-        ground_truth = -1;
+        raw_f1 = (int)(delta_ns / 1000);  /* 包到达间隔（微秒）*/
+        raw_f2 = (int)skb->len;           /* 包大小 */
+        raw_pacing = 0;                   /* UDP 无 Pacing Rate */
+        ground_truth = -1;                /* UDP 无法直接感知丢包 */
     }
 
     ctx->last_ts = now;
 
-    // ========================================================================
-    // 步骤5: 三线 EMA 信号处理 (Triple-EMA System) ★ V-Max+ 特性
-    // ========================================================================
-    // 三线 EMA 系统用于构建动力学特征，实现相空间分析
-    // Fast (α=0.5): 瞬时位置，几乎无滞后
-    // Mid (α=0.1): 短期趋势，滤除高频噪声
-    // Slow (α=0.01): 物理基准，极其稳定
+    /*
+     * 步骤 6：三线 EMA 信号处理系统
+     *
+     * 指数移动平均（EMA）是一种常用的信号平滑技术。我们使用三条不同速度的
+     * EMA 线来构建动力学特征，借鉴了经典力学中的相空间分析方法：
+     *
+     *   快线（α=0.5）：几乎无滞后，反映瞬时位置
+     *   中线（α=0.1）：滤除高频噪声，反映短期趋势
+     *   慢线（α=0.01）：极其稳定，作为物理基准
+     *
+     * 通过计算三条线之间的差值，可以得到：
+     *   - 突变强度（快线 - 中线）：检测突发干扰
+     *   - 速度（中线 - 慢线）：判断拥塞是在恶化还是缓解
+     *   - 加速度（当前速度 - 上次速度）：预测拐点
+     */
 
     if (ctx->init_done == 0) {
-        // 冷启动: 用首个原始值初始化所有三条均线
-        // 使用左移8位 (×256) 转换为定点数格式
-        u32 init_val = (u32)raw_f1 << 8;
+        /* 冷启动：用首个原始值初始化所有三条均线 */
+        u32 init_val = (u32)raw_f1 << 8;  /* 转换为定点数格式（×256）*/
 
         ctx->fast_ema = init_val;
         ctx->mid_ema = init_val;
         ctx->slow_ema = init_val;
         ctx->last_velocity = 0;
 
-        // 保持原有初始化逻辑
         ctx->ema_feature1 = raw_f1;
         ctx->ema_feature2 = raw_f2;
         ctx->ema_jitter = 0;
@@ -775,108 +895,89 @@ int net_predictor(struct __sk_buff *skb) {
         return TC_ACT_OK;
     }
 
-    // ========================================================================
-    // 步骤5.1: 三线 EMA 更新 (定点数运算)
-    // ========================================================================
-    // 公式: new_ema = (α × raw + (256-α) × old_ema) >> 8
-    // 注意: raw_f1 需要先左移8位转换为定点数格式
-    //
-    // ★ 关键安全措施: 夹紧 raw_f1 避免溢出
-    // 问题1: ctx->*_ema 是 u32，(raw_f1 << 8) 超过 u32 上限会截断
-    // 问题2: 后续 (int)ctx->*_ema 强转，超过 INT32_MAX 会符号翻转
-    // 解决: 夹紧 raw_f1 <= 8,000,000 us，保证 (raw_f1 << 8) <= INT32_MAX
-    //       超过 8 秒的连接被视为"异常/死亡"状态，AI 会学习这个饱和值
+    /*
+     * 步骤 6.1：三线 EMA 更新（定点数运算）
+     *
+     * EMA 更新公式：new_ema = α × raw + (1-α) × old_ema
+     * 定点数实现：new_ema = (α × raw + (256-α) × old_ema) >> 8
+     *
+     * 为防止溢出，需要对 raw_f1 进行钳位处理。
+     */
     if (raw_f1 > (int)RAW_F1_MAX_US) raw_f1 = (int)RAW_F1_MAX_US;
 
-    // 快线: α = 128/256 = 0.5 (几乎无滞后)
-    // ★ 修复: (u64) 强转避免 u32 乘法溢出
+    /* 快线更新：α = 128/256 = 0.5 */
     ctx->fast_ema = (((u64)raw_f1 << 8) * EMA_FAST_ALPHA +
                      (u64)ctx->fast_ema * EMA_FAST_INV_ALPHA) >> 8;
 
-    // 中线: α = 25/256 ≈ 0.1 (滤除高频噪声)
+    /* 中线更新：α = 25/256 ≈ 0.1 */
     ctx->mid_ema = (((u64)raw_f1 << 8) * EMA_MID_ALPHA +
                     (u64)ctx->mid_ema * EMA_MID_INV_ALPHA) >> 8;
 
-    // 慢线: α = 3/256 ≈ 0.01 (物理基准，极其稳定)
+    /* 慢线更新：α = 3/256 ≈ 0.01 */
     ctx->slow_ema = (((u64)raw_f1 << 8) * EMA_SLOW_ALPHA +
                      (u64)ctx->slow_ema * EMA_SLOW_INV_ALPHA) >> 8;
 
-    // ========================================================================
-    // 步骤5.2: 动力学特征计算 (Kinematic Features)
-    // ========================================================================
-    // 这些特征用于机械门控判定和五维动力学输入
-    // ★ 使用 s64 中间量避免 u32 -> int 强转时可能的符号问题
+    /*
+     * 步骤 6.2：动力学特征计算
+     *
+     * 从三线 EMA 系统中提取动力学特征，用于机械门控判定和神经网络输入。
+     */
 
-    // 突变强度 (Deviation): 高频噪声或突发干扰
-    // 正值 = 瞬时值高于趋势，负值 = 瞬时值低于趋势
+    /* 突变强度：快线与中线的差值，反映高频噪声或突发干扰 */
     s64 deviation_s64 = (s64)ctx->fast_ema - (s64)ctx->mid_ema;
     int deviation = (deviation_s64 > INT_MAX) ? INT_MAX :
                     (deviation_s64 < INT_MIN) ? INT_MIN : (int)deviation_s64;
 
-    // 速度 (Velocity): 拥塞恶化(>0)还是缓解(<0)
+    /* 速度：中线与慢线的差值，反映拥塞恶化或缓解趋势 */
     s64 velocity_s64 = (s64)ctx->mid_ema - (s64)ctx->slow_ema;
     int velocity = (velocity_s64 > INT_MAX) ? INT_MAX :
                    (velocity_s64 < INT_MIN) ? INT_MIN : (int)velocity_s64;
 
-    // 加速度 (Acceleration): 恶化速度是否在加快
+    /* 加速度：当前速度与上次速度的差值，用于预测拐点 */
     int accel = velocity - ctx->last_velocity;
-    ctx->last_velocity = velocity;  // 保存用于下次计算
+    ctx->last_velocity = velocity;
 
-    // 保持原有 EMA 更新逻辑 (兼容性)
-    // ★ 修复: u64 强转防止乘法溢出 (与三线 EMA 保持一致)
+    /* 兼容性：保持原有 EMA 更新逻辑 */
     u32 new_ema_f1 = (u32)(((u64)raw_f1 * EMA_ALPHA +
                            (u64)ctx->ema_feature1 * EMA_INV_ALPHA) >> 8);
     u32 new_ema_f2 = (u32)(((u64)raw_f2 * EMA_ALPHA +
                            (u64)ctx->ema_feature2 * EMA_INV_ALPHA) >> 8);
 
-
-    // 计算趋势 (Diff) - 用于原有逻辑兼容
     int diff = raw_f1 - (int)ctx->ema_feature1;
-
-    // 计算抖动 EMA
     u32 abs_diff = diff > 0 ? (u32)diff : (u32)(-diff);
     u32 new_ema_jitter = (u32)(((u64)abs_diff * EMA_ALPHA +
                                (u64)ctx->ema_jitter * EMA_INV_ALPHA) >> 8);
 
-    // 更新上下文
     ctx->ema_feature1 = new_ema_f1;
     ctx->ema_feature2 = new_ema_f2;
     ctx->ema_jitter = new_ema_jitter;
 
-    // ========================================================================
-    // 步骤5.3: 机械门控 (Mechanical Gating) - 快速路径判定 ★ V-Max+ 核心创新
-    // ========================================================================
-    // 原理: 同时满足三个条件时，判定为安全，跳过 AI 推理
-    // 1. 无历史丢包 (TCP 协议栈未确认任何重传)
-    // 2. 微小抖动 (|Deviation| < 200μs)
-    // 3. 稳态趋势 (|Velocity| < 5%)
-    //
-    // 科学意义: 90%+ 的包走快速路径，CPU 开销可忽略不计
-
+    /*
+     * 步骤 7：机械门控（快速路径判定）
+     *
+     * 机械门控是本系统的核心创新之一，借鉴了 CPU 分支预测的"快速路径"思想。
+     * 在网络平稳期（占 99% 的时间），运行神经网络推理是算力浪费。
+     *
+     * 门控条件（同时满足以下三个条件时判定为安全）：
+     *   1. 无历史丢包：TCP 协议栈未确认任何重传
+     *   2. 微小抖动：|突变强度| < 200μs
+     *   3. 稳态趋势：|速度| < 5%
+     *
+     * 满足条件时跳过 AI 推理，直接使用缓存的预测结果，CPU 开销几乎为零。
+     */
     int use_fast_path = 0;
-    int is_fast_path_flag = 0;  // 用于标记上报样本
+    int is_fast_path_flag = 0;
 
-    // 条件1: 无丢包 (仅 TCP 有效，UDP 始终为 false)
     int no_loss = (ground_truth == 0);
-
-    // 条件2: 微小抖动
-    // deviation 是定点数 (×256)，需要转换回微秒
-    // |deviation| / 256 < SAFE_DEVIATION_THRESHOLD_US
-    // 等价于: |deviation| < SAFE_DEVIATION_THRESHOLD_US << 8
     int abs_deviation = deviation > 0 ? deviation : -deviation;
     int small_deviation = (abs_deviation < (SAFE_DEVIATION_THRESHOLD_US << 8));
 
-    // 条件3: 稳态趋势
-    // |velocity| / slow_ema < SAFE_VELOCITY_THRESHOLD_PCT / 100
-    // 等价于: |velocity| * 100 < slow_ema * SAFE_VELOCITY_THRESHOLD_PCT
     int abs_velocity = velocity > 0 ? velocity : -velocity;
     int stable_trend = 0;
     if (ctx->slow_ema > 0) {
-        // 使用 u64 防止乘法溢出
         stable_trend = ((u64)abs_velocity * 100 < (u64)ctx->slow_ema * SAFE_VELOCITY_THRESHOLD_PCT);
     }
 
-    // 综合判定: TCP + 无丢包 + 微小抖动 + 稳态趋势
     if (is_tcp && no_loss && small_deviation && stable_trend) {
         use_fast_path = 1;
         is_fast_path_flag = 1;
@@ -885,432 +986,279 @@ int net_predictor(struct __sk_buff *skb) {
         update_stat(STAT_GATING_SLOW_PATH);
     }
 
-    // ========================================================================
-    // 步骤6: 神经网络输入装载 (五维动力学输入) ★ V-Max+ 重构
-    // ========================================================================
-    // 重构: 从"比率归一化"升级为"动力学特征"
-    // 所有特征都相对于 slow_ema (物理基准) 进行归一化
-    //
-    // ★ 关键修正: 使用统一缩放因子 UNIFIED_SCALE_BITS (现在是 8)
-    // 当 raw == base 时: (raw << 8) / base = 256
-    // 用户态归一化后: 256 / 256.0 = 1.0 ✓
-
+    /*
+     * 步骤 8：神经网络输入装载（五维动力学输入）
+     *
+     * 将提取的特征转换为神经网络的输入格式。所有特征都相对于慢线 EMA
+     * （物理基准）进行归一化，实现协议无关性。
+     *
+     * 五维输入：
+     *   Input[0]: 相对位置 - 当前水位相对于物理基准
+     *   Input[1]: 突变强度 - 高频噪声或突发干扰
+     *   Input[2]: 速度     - 拥塞恶化或缓解趋势
+     *   Input[3]: 加速度   - 预测拐点的关键
+     *   Input[4]: 管道容量 - TCP 使用 Pacing Rate，UDP 置零
+     */
     int input[INPUT_DIM];
 
-    // 防止除零: 确保 base 有最小值且为正数
-    // 使用 int 避免超大 u32 转 int 时符号反转
+    /* 防止除零：确保基准值有最小值 */
     int base = (int)ctx->slow_ema;
-    if (base < 256) base = 256;  // 最小值 256 (即 1.0ms 的定点表示)
+    if (base < 256) base = 256;
 
-    // Input[0]: 相对位置 (Relative Position)
-    // 公式: (Raw_RTT_fixed << UNIFIED_SCALE_BITS) / Slow_EMA
-    // 含义: 当前水位相对于物理基准的高度
-    //
-    // raw_f1 是原始微秒，而 base (slow_ema) 是定点×256
-    //   其他特征 (deviation/velocity/accel) 已经是定点×256 格式
-    //   为保持量纲一致，必须先将 raw_f1 转换为定点格式
-    //
-    //   修复前: (raw << 8) / (raw×256) = 1      ✗ (少了256倍)
-    //   修复后: (raw×256 << 8) / (raw×256) = 256 ✓
+    /* Input[0]: 相对位置 */
     {
-        u64 raw_f1_fixed = (u64)raw_f1 << 8;  // 转换为定点×256 格式
+        u64 raw_f1_fixed = (u64)raw_f1 << 8;
         input[0] = (int)((raw_f1_fixed << UNIFIED_SCALE_BITS) / (u32)base);
     }
 
-    // Input[1]: 突变强度 (Deviation)
-    // 公式: (Fast_EMA - Mid_EMA) << UNIFIED_SCALE_BITS / Slow_EMA
-    // 含义: 高频噪声或突发干扰的强度
+    /* Input[1]: 突变强度 */
     {
         int sign = (deviation >= 0) ? 1 : -1;
         u32 abs_val = (deviation >= 0) ? (u32)deviation : (u32)(-deviation);
         input[1] = sign * (int)(((u64)abs_val << UNIFIED_SCALE_BITS) / (u32)base);
     }
 
-    // Input[2]: 速度 (Velocity / Momentum)
-    // 公式: (Mid_EMA - Slow_EMA) << UNIFIED_SCALE_BITS / Slow_EMA
-    // 含义: 拥塞是在恶化(>0)还是在缓解(<0)
+    /* Input[2]: 速度 */
     {
         int sign = (velocity >= 0) ? 1 : -1;
         u32 abs_val = (velocity >= 0) ? (u32)velocity : (u32)(-velocity);
         input[2] = sign * (int)(((u64)abs_val << UNIFIED_SCALE_BITS) / (u32)base);
     }
 
-    // Input[3]: 加速度 (Acceleration / Jerk)
-    // 公式: (Current_Velocity - Last_Velocity) << UNIFIED_SCALE_BITS / Slow_EMA
-    // 含义: 恶化的速度是否在加快？(预测拐点的关键)
+    /* Input[3]: 加速度 */
     {
         int sign = (accel >= 0) ? 1 : -1;
         u32 abs_val = (accel >= 0) ? (u32)accel : (u32)(-accel);
         input[3] = sign * (int)(((u64)abs_val << UNIFIED_SCALE_BITS) / (u32)base);
     }
 
-    // Input[4]: 管道容量 (Capacity)
-    // ★ 重构: 使用对数缩放解决带宽跨越多个数量级的问题
-    //
-    // 问题分析:
-    //   原方案 (线性缩放): Pacing Rate >> 17，钳位到 1024
-    //   饱和阈值: 1024 * 131072 = 134 Mbps
-    //   这意味着 1Gbps 和 10Gbps 流看起来完全相同！
-    //
-    // 解决方案: 对数缩放 (Log-scale)
-    //   log2(1 Mbps)  ≈ 20  -> 归一化后 0.08
-    //   log2(100 Mbps) ≈ 27 -> 归一化后 0.11
-    //   log2(1 Gbps)  ≈ 30  -> 归一化后 0.12
-    //   log2(10 Gbps) ≈ 33  -> 归一化后 0.13
-    //
-    // 内核态使用简化的 log2 近似: 计算最高有效位位置
-    // 结果映射到 [0, 256] 范围，与其他特征量级一致
-    //
+    /*
+     * Input[4]: 管道容量
+     *
+     * TCP 使用对数缩放的 Pacing Rate，解决带宽跨越多个数量级的问题。
+     * UDP 置零，神经网络会学习忽略此特征。
+     */
     if (is_tcp) {
-        // =====================================================================
-        // ★ V-Max+ 修复：解除带宽感知的物理枷锁 (Fix Feature Obliteration)
-        // =====================================================================
-        // 问题：之前在 log2 计算之前就对 raw_pacing 进行了钳位 (>3000 截断)
-        //       这导致 12Mbps 以上的网络带宽特征完全相同
-        //
-        // 修复：让 log2 函数本身作为动态范围压缩器
-        //       - raw_pacing 范围: [1, 2^25] (对应 4KB/s ~ 100Gbps)
-        //       - log2 输出范围: [0, 25]
-        //       - 缩放后输出: [0, 250] (乘以10)
-        //
-        // 物理意义:
-        //   1 Mbps  → raw_pacing ≈ 256  → log2 ≈ 8  → input[4] = 80
-        //   10 Mbps → raw_pacing ≈ 2500 → log2 ≈ 11 → input[4] = 110
-        //   100 Mbps → raw_pacing ≈ 25000 → log2 ≈ 15 → input[4] = 150
-        //   1 Gbps  → raw_pacing ≈ 250000 → log2 ≈ 18 → input[4] = 180
-        //   10 Gbps → raw_pacing ≈ 2500000 → log2 ≈ 21 → input[4] = 210
-        // =====================================================================
-
-        // 使用二分查找计算 log2，避免 while 循环导致验证器状态爆炸
-        // 这是确定性的固定次数比较，验证器可以处理
+        /* 使用二分查找计算 log2，避免循环导致验证器状态爆炸 */
         int log_val = 0;
         if (raw_pacing > 0) {
             u32 temp = (u32)raw_pacing;
-            // 二分查找最高有效位位置 (固定 5 次比较，覆盖 32 位)
             if (temp >= (1U << 16)) { log_val += 16; temp >>= 16; }
             if (temp >= (1U << 8))  { log_val += 8;  temp >>= 8;  }
             if (temp >= (1U << 4))  { log_val += 4;  temp >>= 4;  }
             if (temp >= (1U << 2))  { log_val += 2;  temp >>= 2;  }
             if (temp >= (1U << 1))  { log_val += 1; }
         }
-
-        // 物理意义缩放：乘以 10，使不同带宽等级有足够区分度
-        // log2(256) = 8  → 80
-        // log2(2^21) = 21 → 210
         input[4] = log_val * 10;
-
-        // 最终安全钳位（防止 int16 溢出，不影响正常带宽范围的区分）
         if (input[4] > 256) input[4] = 256;
     } else {
-        // UDP: 黑盒模式
-        // =====================================================================
-        // ★ 关键修复：训练/推理一致性 (Training-Inference Consistency)
-        // =====================================================================
-        // 问题分析：
-        //   用户态训练时，为了防止"身份映射"泄漏，强制将 input[4] 置为 0
-        //   这意味着与 input[4] 相关的权重 W1[4][h] 在训练中梯度恒为 0
-        //   这些权重将保持 Xavier 随机初始值
-        //
-        // 如果推理时赋予 input[4] 非零值：
-        //   hidden[h] += input[4] * W1[4][h]  (随机权重!)
-        //   = 向每个隐藏神经元注入与拥塞成正比的随机偏置
-        //   = 彻底破坏 UDP 预测稳定性
-        //
-        // 解决方案：推理端也必须置零，保持与训练端一致
-        // 只有当决定在训练中也使用拥塞情报作为特征时，才能在此赋值
-        // =====================================================================
+        /* UDP：保持与训练端一致，置零 */
         input[4] = 0;
     }
 
-    // ========================================================================
-    // 钳位保护 (Feature Clamping) ★ 完美版
-    // ========================================================================
-    // 使用 int16 安全范围，防止极端值溢出
-    // 用户态归一化后：[-128, 128] 的合理范围
+    /* 特征钳位：防止极端值导致溢出 */
     #pragma unroll
     for (int i = 0; i < INPUT_DIM; i++) {
         if (input[i] > FEATURE_CLAMP_MAX) input[i] = FEATURE_CLAMP_MAX;
         if (input[i] < FEATURE_CLAMP_MIN) input[i] = FEATURE_CLAMP_MIN;
     }
 
-    // ========================================================================
-    // 步骤7: 神经网络推理 (带机械门控) ★ V-Max+ 重构
-    // ========================================================================
-    // 关键优化: 机械门控 + 自适应采样双重节流
-    // 1. 机械门控: 稳态时跳过 AI 推理，直接使用缓存
-    // 2. 自适应采样: 每流每 10ms 最多一次推理
-
+    /*
+     * 步骤 9：神经网络推理（带机械门控）
+     *
+     * 根据机械门控的判定结果，决定是执行 AI 推理还是使用缓存。
+     * 同时应用自适应采样机制，每流每 10ms 最多执行一次推理。
+     */
     int output = 0;
 
     if (use_fast_path) {
-        // [机械快速路径] 跳过 AI 推理，使用缓存
-        // 科学意义: 90%+ 的包走此路径，CPU 开销几乎为 0
+        /* 机械快速路径：跳过推理，使用缓存 */
         output = ctx->cached_prob;
-
-        // 关键: 即使跳过推理，也要跳转到数据上报
-        // 实现"热备份"训练机制
         goto data_report;
     }
 
-    // [AI 慢速路径] 执行完整推理
-    // 检查采样间隔 (V-Max 自适应采样)
+    /* AI 慢速路径：检查采样间隔后执行推理 */
     if (now - ctx->last_inference_ts > MIN_INFERENCE_INTERVAL_NS) {
-        // [Run Inference] 调用独立的推理函数 (BPF-to-BPF call)
-        // 这样可以减少主程序的指令数量，绕过验证器限制
         output = run_neural_inference(input, w);
-
-        // 更新缓存
         ctx->cached_prob = output;
         ctx->last_inference_ts = now;
-
         update_stat(STAT_PREDICTED);
     } else {
-        // [Skip Inference] 复用缓存，CPU 开销几乎为 0
         output = ctx->cached_prob;
     }
 
-    // ========================================================================
-    // 步骤8: 神经弹性控制 (Neuro-Elastic Control - Omega+ Core)
-    // ========================================================================
-    // 【P8修复】smooth_risk 已移至 flow_ctx，实现真正的 Per-Flow 控制
+    /*
+     * 步骤 10：神经弹性控制
+     *
+     * 将 AI 的瞬时预测转换为平滑的控制信号，防止系统震荡。
+     * 借鉴控制理论中的 PID 控制器设计思想。
+     */
 
-    // 8.1 EWMA 低通滤波 (The Damping Layer)
-    // 防止AI输出的高频抖动导致系统震荡
-    // 公式: Smooth = (Alpha * Inst + (256 - Alpha) * Old) >> 8
-    int inst_risk = output;  // 瞬时风险 (AI原始输出)
+    /* EWMA 低通滤波：平滑 AI 输出，消除高频抖动 */
+    int inst_risk = output;
     int smooth_risk = (CTRL_SMOOTH_ALPHA * inst_risk +
                       (256 - CTRL_SMOOTH_ALPHA) * ctx->smooth_risk) >> 8;
-
-    // 更新 Per-Flow 控制状态
     ctx->smooth_risk = smooth_risk;
 
-    // 8.2 死区滤波 (Dead Zone Filtering)
-    // 低于阈值时不执行任何干预，避免无意义微操
+    /* 死区滤波：低于阈值时不干预，保护 TCP 自然收敛 */
     if (smooth_risk < CTRL_DEAD_ZONE) {
         goto data_report;
     }
 
     update_stat(STAT_HIGH_RISK);
 
-    // 8.4 连续流形映射 (Continuous Mapping)
-    // 将 [DEAD_ZONE, 100] 映射为 [0, 100] 的激活度
-    // Activation = (Risk - DeadZone) * 100 / (100 - DeadZone)
-    // 简化: Activation ≈ (Risk - 20) * 5 >> 2 (for DeadZone=20)
-    // 使用位移替代除法，因为BPF不支持有符号除法
+    /* 连续流形映射：将风险值映射为激活度 */
     int activation = ((smooth_risk - CTRL_DEAD_ZONE) * 5) >> 2;
     if (activation > 100) activation = 100;
     if (activation < 0) activation = 0;
 
-    // ========================================================================
-    // ⚠️ 指针失效警告 (Pointer Invalidation Warning)
-    // ========================================================================
-    // 从此处开始，eth/iph/tcph/udph 指针不再可靠！
-    // bpf_skb_store_bytes (由 update_tos_safe 调用) 可能导致内核重新分配
-    // skb 数据区，使所有之前通过 skb->data 获取的指针失效。
-    //
-    // 后续访问包头必须使用 bpf_skb_load_bytes() 安全地重新读取。
-    // 当前代码已正确处理：step 8.6/8.7 中的 TOS 读取都使用了 bpf_skb_load_bytes。
-    // ========================================================================
+    /*
+     * 注意：从此处开始，之前获取的包头指针（eth/iph 等）可能已失效。
+     * bpf_skb_store_bytes 可能导致内核重新分配 skb 数据区。
+     * 后续访问包头必须使用 bpf_skb_load_bytes 重新读取。
+     */
 
-    // 8.5 动态 DSCP (路权争取 - Multi-Level)
-    // 随着激活度增加，逐步提升包的优先级
-    // 【P7修复】使用 update_dscp_safe 保留 ECN 位
+    /* 动态 DSCP 提权：根据激活度分级提升包优先级 */
     __u8 dscp = 0;
-    if (activation > 0)  dscp = 0xB8;  // EF (Expedited Forwarding) - DSCP 46
-    if (activation > 50) dscp = 0xE0;  // CS7 (Critical) - DSCP 56
-    if (activation > 80) dscp = 0xB8;  // 保持 EF，不再用 0xEF (会污染ECN)
+    if (activation > 0)  dscp = 0xB8;  /* EF (Expedited Forwarding) */
+    if (activation > 50) dscp = 0xE0;  /* CS7 (Critical) */
+    if (activation > 80) dscp = 0xB8;  /* 保持 EF，避免污染 ECN */
 
     if (dscp != 0) {
-        // 【P7修复】使用 update_dscp_safe 只改 DSCP，保留 ECN 位
         if (update_dscp_safe(skb, dscp) == 0) {
             update_stat(STAT_QOS_APPLIED);
         }
     }
 
-    // 8.5 神经克隆 (V-Max Elastic Iso-Bandwidth + 三层防线)
-    // V-Max 弹性公式: Target = Capacity * (1 + Overdraft) / (1 + Clone)
-    // 允许 30% 透支，利用路由器缓冲吸收突发
-    // ★ 新增三层防线：熔断 → 时间状态机 → 配额检查
+    /*
+     * 神经克隆：概率性双发机制
+     *
+     * 当预测到高丢包风险时，复制数据包以提高到达概率。
+     * 使用弹性公式平衡克隆收益与带宽消耗，允许 30% 透支利用路由器缓冲。
+     */
     int clone_prob = activation;
     if (clone_prob > CTRL_MAX_CLONE_PROB) {
         clone_prob = CTRL_MAX_CLONE_PROB;
     }
-    // 【P8修复】last_clone_prob 已删除（仅调试用，可从 activation 实时算出）
 
-    // 概率性克隆决策
     if (clone_prob > 0 && is_tcp) {
-        // 获取 socket 用于容量计算
         struct sock *sk_clone = (struct sock *)skb->sk;
         if (sk_clone) {
-            // 使用 bpf_sk_fullsock 安全获取 socket 状态
             struct bpf_sock *bsk_clone = bpf_sk_fullsock((struct bpf_sock *)sk_clone);
 
-            // 仅在ESTABLISHED状态克隆，避开握手/挥手
-            if (bsk_clone && bsk_clone->state == 1) {  // TCP_ESTABLISHED
-                // 使用 bpf_tcp_sock 获取吞吐量估算 (替代 sk_pacing_rate)
+            /* 仅在 ESTABLISHED 状态克隆，避开握手/挥手 */
+            if (bsk_clone && bsk_clone->state == 1) {
                 struct bpf_tcp_sock *btsk_clone = bpf_tcp_sock((struct bpf_sock *)sk_clone);
                 u64 capacity = 0;
                 if (btsk_clone) {
-                    // 使用 rate_delivered * mss 估算吞吐量
                     capacity = (u64)btsk_clone->rate_delivered * btsk_clone->mss_cache;
                 }
 
-                // V-Max: 计算弹性目标速率（用于决策和调试）
-                // Target = Capacity * (100 + Overdraft) / (100 + CloneProb)
+                /* 计算弹性目标速率 */
                 u64 target_rate = 0;
                 if (capacity > 0) {
                     u64 numerator = capacity * (100 + OVERDRAFT_FACTOR);
                     u32 denominator = 100 + clone_prob;
                     target_rate = numerator / denominator;
 
-                    // V-Max: 只有当实际克隆会导致超出弹性余量时才设置ECN
-                    // 【P7修复】使用内核 helper，自动检查 ECT 再设置 CE
+                    /* 超出弹性余量时发送 ECN 信号 */
                     if (target_rate < capacity && activation > 50) {
-                        // bpf_skb_ecn_set_ce 返回 1 表示成功设置 CE
-                        // 返回 0 表示包是 Not-ECT，未修改
                         if (bpf_skb_ecn_set_ce(skb) == 1) {
-                            // ★ Layer 2: 记录 ECN 触发时间戳
-                            // 【竞态修复】直接调用，函数内部访问 budget_status_map
                             trigger_ecn_with_timestamp();
                         }
                     }
                 }
 
-                // ★ 三层防线检查 (在执行克隆之前)
-                // 【竞态修复】函数内部访问 budget_config_map 和 budget_status_map
+                /* 三层防线检查后执行克隆 */
                 int clone_allowed = check_clone_allowed(skb->len);
-
-                // 执行克隆决策 (需通过三层防线 + 概率检查)
                 if (clone_allowed && (bpf_get_prandom_u32() % 100) < (u32)clone_prob) {
-                    // ★ 修复时序问题: 先提升DSCP，再克隆
-                    // 【P7修复】使用 update_dscp_safe 保留 ECN 位，DSCP 用 EF (0xB8)
-                    __u8 high_dscp = 0xB8;  // EF (Expedited Forwarding) - DSCP 46
+                    __u8 high_dscp = 0xB8;
                     update_dscp_safe(skb, high_dscp);
 
                     int clone_ret = bpf_clone_redirect(skb, skb->ifindex, 0);
                     if (clone_ret == 0) {
                         update_stat(STAT_CLONE_SENT);
                     }
-                    // 注: 即使克隆失败，原始包保持高优先级也是合理的
-                    // 因为系统已判定需要干预
                 }
             }
         }
     }
 
-    // 8.7 ECN 标记 (拥塞信号 - 后备机制)
-    // 对于未克隆但高激活度的情况，仍然发送拥塞信号
-    // V-Max: 提高阈值到 70%，因为低于此值透支因子足以吸收
-    // 【P7修复】使用内核 helper，自动检查 ECT 再设置 CE
+    /* ECN 后备机制：对高激活度但未克隆的包发送拥塞信号 */
     if (activation > 70 && is_tcp) {
-        bpf_skb_ecn_set_ce(skb);  // 自动检查 ECT，符合 RFC 3168
+        bpf_skb_ecn_set_ce(skb);
     }
 
 data_report:
-    ;  // Empty statement required after label before declaration
+    ;  /* 标签后需要空语句 */
 
-    // ========================================================================
-    // 步骤9: 智能分级采样 (Smart Stratified Sampling) - V-Max+ 最终修正版
-    // ========================================================================
+    /*
+     * 步骤 11：智能分级采样
+     *
+     * 将训练样本上报到用户态，采用分级采样策略平衡数据质量与系统开销。
+     * 优先级从高到低：真实丢包 > UDP 样本 > 困难负样本 > 简单负样本
+     */
     {
-        // 1. 全局速率限制 (保护 RingBuffer)
-        // 防止高 PPS 流量打爆用户态，即使是高价值样本也要服从物理限制
+        /* 全局速率限制：防止高 PPS 下 Ring Buffer 溢出 */
         int rate_limit_ok = 1;
-        // 【修复】从 report_map 读取，而非 global_map
         struct report_ctx *r_ctx = bpf_map_lookup_elem(&report_map, &zero);
 
         if (r_ctx) {
-            // 检查每秒计数器是否需要重置
-            //
-            // ★ 性能权衡说明 (Intentional Race Condition):
-            // 以下重置逻辑在多核环境下存在微小的竞争窗口：
-            //   CPU0: 检查条件为真，准备重置
-            //   CPU1: 同时检查条件为真，也准备重置
-            //   结果: report_count 可能被多次清零
-            //
-            // 为什么不用 bpf_spin_lock?
-            //   1. 自旋锁会显著降低高 PPS 场景下的吞吐量
-            //   2. 这只是采样器，短暂超限的后果仅仅是多几条日志
-            //   3. 统计意义上，误差 < 0.1%，完全可以接受
-            //
-            // 结论: 这是有意为之的性能优先设计，而非遗漏
+            /* 每秒重置计数器 */
             if (now - r_ctx->report_reset_ts > REPORT_RATE_RESET_NS) {
                 r_ctx->report_count = 0;
                 r_ctx->report_reset_ts = now;
             }
-            // 超过物理上限则停止上报
             if (r_ctx->report_count >= MAX_REPORT_RATE_PER_SEC) {
                 rate_limit_ok = 0;
             }
         }
 
-        // 2. 智能分级采样逻辑
+        /* 分级采样逻辑 */
         if (rate_limit_ok) {
-            // 使用千分比 (0-999) 避免整型除法精度丢失
             u32 random_val = bpf_get_prandom_u32() % 1000;
-            u32 threshold = 0; // 默认阈值，0 表示不采样
+            u32 threshold = 0;
 
-            // --- 优先级 1: 真实丢包 (TCP Loss) ---
-            // 黄金样本：包含最核心的梯度信息，必须 100% 上报
+            /* 优先级 1：真实丢包样本，100% 上报 */
             if (ground_truth == 1) {
-                threshold = 1000; // 100% (1000/1000)
+                threshold = 1000;
             }
-
-            // --- 优先级 2: UDP/QUIC 样本 (Unknown GT) ---
-            // 关键逻辑：内核无法判断 UDP 是否丢包 (ground_truth == -1)
-            // 必须上报给用户态 ProbeManager 打"软标签"，不能过滤太狠
+            /* 优先级 2：UDP 样本，需要用户态打软标签 */
             else if (ground_truth == -1) {
                 int rate = p->sample_rate;
                 if (rate <= 0) rate = DEFAULT_SAMPLE_RATE;
-                // 将百分比转换为千分比 (例如 5% -> 50)
                 threshold = rate * 10;
             }
-
-            // --- 优先级 3: 困难负样本 (Hard Negatives) ---
-            // 定义：AI 预测高危(>50)，但 TCP 实际上没丢包(GT=0)
-            // 意义：这是"假阳性"误判，需要上报数据来纠正模型，告诉它"别紧张"
+            /* 优先级 3：困难负样本（AI 预测高危但实际安全）*/
             else if (output > 50) {
-                threshold = 200; // 20% (200/1000) - 给予较高权重
+                threshold = 200;  /* 20% */
             }
-
-            // --- 优先级 4: 简单负样本 (Easy Negatives) ---
-            // 定义：AI 预测安全，实际也安全。
-            // 现状：占网络流量的 99%，信息熵极低。
+            /* 优先级 4：简单负样本 */
             else {
-                // 必须保留极少量，防止"灾难性遗忘" (Catastrophic Forgetting)
-
                 if (is_fast_path_flag) {
-                    // 机械门控路径：极其平稳，几乎无信息量
-                    // 采样率压到 0.1%，防止"灯下黑"即可
-                    threshold = 1; // 0.1% (1/1000)
+                    threshold = 1;   /* 0.1% */
                 } else {
-                    // AI 慢速路径的普通安全样本
-                    // 采样率 1.0%，维持对普通状态的认知
-                    threshold = 10; // 1.0% (10/1000)
+                    threshold = 10;  /* 1.0% */
                 }
             }
 
-            // 3. 执行采样提交
-            // 只有随机数落入阈值范围内才上报
+            /* 执行采样提交 */
             if (random_val < threshold) {
                 struct train_sample *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
                 if (e) {
-                    // 填充 5 维特征
+                    /* 填充训练样本 */
                     #pragma unroll
                     for (int i = 0; i < INPUT_DIM; i++) {
                         e->features[i] = input[i];
                     }
                     e->risk_score = output;
-                    e->ground_truth = ground_truth; // 关键：带上真值
-                    e->is_fast_path = is_fast_path_flag; // 关键：带上路径来源
+                    e->ground_truth = ground_truth;
+                    e->is_fast_path = is_fast_path_flag;
                     e->flow = fkey;
-                    // 调试用：把 slow_ema 传上去看看
                     e->debug_ema = (int)(ctx->slow_ema >> 12);
 
                     bpf_ringbuf_submit(e, 0);
 
-                    // 更新速率限制计数器
-                    // 【修复】使用 r_ctx (report_map) 而非 g_ctx_report
                     if (r_ctx) {
                         __sync_fetch_and_add(&r_ctx->report_count, 1);
                     }
@@ -1324,54 +1272,40 @@ data_report:
 
 char LICENSE[] SEC("license") = "GPL";
 
-// ============================================================================
-// NetPredictor V-Max+ 数据流:
-//
-// 网卡发包 -> TC钩子 -> net_predictor()
-//   -> 快速路径检查 (DSCP/小包/协议)
-//   -> 包头解析 (构建五元组)
-//   -> Hash Map 查找/创建流上下文
-//   -> TCP/UDP 分流处理
-//      - TCP: 白盒透视 (SRTT, CWND) + ACK检测
-//      - UDP: 黑盒行为 (Interval, Size)
-//   -> 三线 EMA 信号处理 ★ V-Max+ 新增
-//      - Fast (α=0.5): 瞬时位置
-//      - Mid (α=0.1): 短期趋势
-//      - Slow (α=0.01): 物理基准
-//   -> 动力学特征计算 ★ V-Max+ 新增
-//      - Deviation: 突变强度
-//      - Velocity: 速度/动量
-//      - Acceleration: 加速度/冲击
-//   -> 机械门控判定 ★ V-Max+ 核心创新
-//      - 无丢包 + 微小抖动 + 稳态趋势 → 快速路径
-//      - 否则 → AI 慢速路径
-//   -> 五维动力学输入装载 ★ V-Max+ 重构
-//      - Input[0]: 相对位置 (Raw/Slow)
-//      - Input[1]: 突变强度 (Deviation/Slow)
-//      - Input[2]: 速度 (Velocity/Slow)
-//      - Input[3]: 加速度 (Accel/Slow)
-//      - Input[4]: 管道容量 (Pacing Rate)
-//   -> 神经网络推理 (带机械门控)
-//   -> 神经弹性控制 (Omega+ 核心)
-//      - EWMA 阻尼滤波
-//      - 死区过滤
-//      - 连续流形映射
-//      - 动态 DSCP 分级
-//      - V-Max 弹性克隆 (带透支因子)
-//      - ECN 拥塞信号 (智能触发)
-//   -> 数据上报 (带 Ground Truth + 快速路径标志 + 速率限制) ★ V-Max+ 重构
-//
-// 关键创新:
-// 1. total_retrans 变化检测 = 铁一般的丢包事实
-// 2. Hash Map 隔离 = 多流互不干扰
-// 3. 迁移学习 = TCP 训练，UDP 也能预测
-// 4. EWMA 阻尼 = 控制理论防震荡
-// 5. 等带宽守恒 = ECN + Clone 置换
-// 6. V-Max 比率归一化 = 跨协议特征统一 (TCP RTT ≈ UDP Interval)
-// 7. V-Max 自适应采样 = CPU 负载锁定 (100Hz/流上限)
-// 8. V-Max 弹性透支 = 30% Buffer 余量利用
-// 9. V-Max+ 三线 EMA = 动力学特征提取 (位置/速度/加速度) ★ 新增
-// 10. V-Max+ 机械门控 = 90%+ 包走快速路径，CPU 开销可忽略 ★ 新增
-// 11. V-Max+ 相空间分析 = 区分周期震荡/路由切换/真实拥塞 ★ 新增
-// 12. V-Max+ 上报速率限制 = 防止高 PPS 下 RingBuffer 溢出 ★ 新增
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 数据处理流程概览
+ * --------------------------------------------------------------------------
+ *
+ * 网卡出站数据包 → TC 钩子 → net_predictor()
+ *
+ *   步骤 1: 快速路径检查
+ *           过滤已标记包、小包、非 TCP/UDP 包
+ *
+ *   步骤 2-4: 包头解析与流上下文管理
+ *             构建五元组，获取或创建流状态
+ *
+ *   步骤 5: 特征工程
+ *           TCP: 白盒模式（SRTT、CWND、重传检测）
+ *           UDP: 黑盒模式（包间隔、包大小）
+ *
+ *   步骤 6: 三线 EMA 信号处理
+ *           快线（α=0.5）: 瞬时位置
+ *           中线（α=0.1）: 短期趋势
+ *           慢线（α=0.01）: 物理基准
+ *
+ *   步骤 7: 机械门控判定
+ *           无丢包 + 微小抖动 + 稳态趋势 → 快速路径
+ *           否则 → AI 慢速路径
+ *
+ *   步骤 8: 五维动力学输入
+ *           相对位置、突变强度、速度、加速度、管道容量
+ *
+ *   步骤 9: 神经网络推理
+ *           定点数量化 MLP，纳秒级推理
+ *
+ *   步骤 10: 神经弹性控制
+ *            EWMA 滤波 → 死区过滤 → DSCP 提权 → 弹性克隆 → ECN 信号
+ *
+ *   步骤 11: 智能分级采样
+ *            真实丢包 > UDP 样本 > 困难负样本 > 简单负样本
+ */

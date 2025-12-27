@@ -1,45 +1,42 @@
 /*
- * NetPredictor Omega: Industrial-Grade Network Intelligence System
- * 工业级网络神经系统 - 侧信道分层探测终极版
+ * common.h - 内核态与用户态共享数据结构定义
  *
- * This program is free software: you can redistribute it and/or modify
- * it under the terms of the GNU Affero General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
+ * 本文件定义了 NetPredictor 系统中内核态（eBPF）与用户态（C++）之间
+ * 通信所需的所有数据结构、常量和协议。这是整个系统的"通用语言"。
+ *
+ * 核心功能：
+ *
+ *   1. 神经网络参数：定义网络结构（5维输入、8维隐藏层、1维输出）
+ *   2. 信号处理参数：三线 EMA 系统的滤波器系数
+ *   3. 流状态结构：五元组标识和每流上下文
+ *   4. 控制策略：动作模式、阈值、采样率配置
+ *   5. 安全机制：三层防线参数（配额、ECN、熔断）
+ *
+ * 设计原则：
+ *
+ *   - 所有结构体都需要考虑内存对齐（使用 pad 字段）
+ *   - 数值类型选择需要兼顾 eBPF 验证器的限制
+ *   - 定点数运算使用 256 作为缩放因子
+ *
+ * 许可证: GNU Affero General Public License v3.0 或更高版本
  */
-
-// ============================================================================
-// src/common.h
-// 文件功能: 定义内核态(eBPF)与用户态(C++)之间的通信协议
-//
-// NetPredictor Omega 版本特性:
-// 1. ACK 真实反馈 - 基于 TCP 重传计数器的 Ground Truth
-// 2. 多流并发 - Hash Map 支持 4096+ 条流同时追踪
-// 3. TCP/UDP 双模引擎 - 白盒透视 + 黑盒行为分析
-// 4. BBR Pacing Rate - 物理带宽容量感知 (5维引擎)
-// 5. 侧信道分层探测 - TCP探测为UDP提供全局拥塞情报 ★ Omega特性
-// ============================================================================
 
 #ifndef __COMMON_H__
 #define __COMMON_H__
 
-// ============================================================================
-// 第1部分: 神经网络超参数
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 第一部分：神经网络结构参数
+ *
+ * 定义了轻量级神经网络的基本结构，采用三层全连接网络（MLP）：
+ *   输入层（5维）→ 隐藏层（8维）→ 输出层（1维）
+ * -------------------------------------------------------------------------- */
 
-#define INPUT_DIM 5      // 输入维度 (Ultimate 5维引擎)
-                         // [0] TCP: SRTT / UDP: Interval
-                         // [1] TCP: CWND / UDP: Size
-                         // [2] Trend (趋势)
-                         // [3] Jitter (抖动)
-                         // [4] Pacing Rate (BBR带宽容量 - 仅TCP有效)
+#define INPUT_DIM 5      /* 输入维度（五维动力学特征）*/
+#define HIDDEN_DIM 8     /* 隐藏层神经元数量 */
+#define OUTPUT_DIM 1     /* 输出层维度（丢包概率）*/
+#define SCALE_FACTOR 256 /* 定点数缩放因子（用于 float32 与 int16 转换）*/
 
-#define HIDDEN_DIM 8     // 隐藏层神经元
-#define OUTPUT_DIM 1     // 输出层 (丢包概率)
-#define SCALE_FACTOR 256 // 定点数缩放因子
-
-// INT_MAX/INT_MIN 定义 (BPF 环境没有 <limits.h>)
-// 用条件编译避免与标准库冲突
+/* 整数边界值定义（eBPF 环境没有 <limits.h>）*/
 #ifndef INT_MAX
 #define INT_MAX  2147483647
 #endif
@@ -47,471 +44,418 @@
 #define INT_MIN  (-2147483647 - 1)
 #endif
 
-// ============================================================================
-// 第2部分: EMA 滤波器参数
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 第二部分：EMA 滤波器参数
+ *
+ * 指数移动平均（Exponential Moving Average）是一种常用的信号平滑技术。
+ * 更新公式：new_ema = α × raw + (1-α) × old_ema
+ * 定点实现：new_ema = (α × raw + (256-α) × old_ema) >> 8
+ * -------------------------------------------------------------------------- */
 
-#define EMA_ALPHA     51   // alpha = 0.2 * 256
-#define EMA_INV_ALPHA 205  // (1-alpha) * 256
+/* 基础 EMA 参数（α = 0.2）*/
+#define EMA_ALPHA     51   /* α = 0.2 × 256 ≈ 51 */
+#define EMA_INV_ALPHA 205  /* (1-α) × 256 = 205 */
 
-// ============================================================================
-// 第2.5部分: 三线 EMA 系统参数 (Triple-EMA System) ★ V-Max+ 特性
-// ============================================================================
-// 三线 EMA 系统用于构建动力学特征，实现相空间分析
-// 通过同时计算位置、速度、加速度，精准区分周期性震荡与真实拥塞
+/* --------------------------------------------------------------------------
+ * 三线 EMA 系统参数
+ *
+ * 采用三条不同速度的 EMA 线构建动力学特征，借鉴经典力学的相空间分析：
+ *
+ *   快线（α=0.5）：几乎无滞后，反映瞬时位置
+ *   中线（α=0.1）：滤除高频噪声，反映短期趋势
+ *   慢线（α=0.01）：极其稳定，作为物理基准
+ *
+ * 通过计算三条线之间的差值，可以得到：
+ *   - 突变强度（快线 - 中线）：检测突发干扰
+ *   - 速度（中线 - 慢线）：判断拥塞趋势
+ *   - 加速度（当前速度 - 上次速度）：预测拐点
+ * -------------------------------------------------------------------------- */
 
-// 快线 (Fast EMA): 贴身肉搏，几乎无滞后，噪声大
-// α = 0.5，定点表示: 128/256
-#define EMA_FAST_ALPHA     128
-#define EMA_FAST_INV_ALPHA 128   // 256 - 128
+/* 快线参数（α = 0.5）*/
+#define EMA_FAST_ALPHA     128  /* α = 0.5 × 256 = 128 */
+#define EMA_FAST_INV_ALPHA 128  /* (1-α) × 256 = 128 */
 
-// 中线 (Mid EMA): 滤除高频噪声，代表主流方向
-// α = 0.1，定点表示: 25/256 (复用现有 CTRL_SMOOTH_ALPHA)
-#define EMA_MID_ALPHA      25
-#define EMA_MID_INV_ALPHA  231   // 256 - 25
+/* 中线参数（α = 0.1）*/
+#define EMA_MID_ALPHA      25   /* α ≈ 0.1 × 256 = 25 */
+#define EMA_MID_INV_ALPHA  231  /* (1-α) × 256 = 231 */
 
-// 慢线 (Slow EMA): 极其稳定，代表链路物理属性
-// α = 0.01，定点表示: 3/256
-#define EMA_SLOW_ALPHA     3
-#define EMA_SLOW_INV_ALPHA 253   // 256 - 3
+/* 慢线参数（α = 0.01）*/
+#define EMA_SLOW_ALPHA     3    /* α ≈ 0.01 × 256 = 3 */
+#define EMA_SLOW_INV_ALPHA 253  /* (1-α) × 256 = 253 */
 
-// raw_f1 上限夹紧 (单位: 微秒)
-// 目的: 保证 (raw_f1 << 8) <= INT32_MAX，避免 (int) 强转时符号翻转
-// 数学推导: INT32_MAX / 256 = 2,147,483,647 / 256 = 8,388,607 us
-// 留裕量取整: 8,000,000 us = 8 秒
-// 工程意义: RTT/间隔超过 8 秒的连接被视为"异常/死亡"状态
+/*
+ * 原始特征值上限（单位：微秒）
+ *
+ * 目的：保证 (raw_f1 << 8) 不超过 INT32_MAX，避免整数溢出
+ * 推导：INT32_MAX / 256 = 8,388,607 μs，取整为 8,000,000 μs = 8 秒
+ * 含义：RTT 或包间隔超过 8 秒的连接被视为异常状态
+ */
 #define RAW_F1_MAX_US      8000000u
 
-// ============================================================================
-// 第2.6部分: 特征缩放与归一化参数 (Feature Scaling & Normalization) ★ 完美版
-// ============================================================================
-//
-// 【设计目标】
-// 1. 内核态：所有特征使用统一缩放，输出范围一致
-// 2. 用户态：归一化到 [-1.0, 1.0]，消除量纲差异
-// 3. 神经网络：接收标准化输入，梯度均衡
-//
-// 【缩放策略】
-// 内核态公式: feature = (raw_diff << UNIFIED_SCALE_BITS) / base
-// 用户态归一化: normalized = feature / FEATURE_NORM_DIVISOR
-//
-// 【数值分析】(RTT=50ms, 100μs微小变化场景)
-//   base = slow_ema = 50000 × 256 = 12,800,000 (EMA定点数)
-//   diff = 100μs × 256 = 25,600 (差值定点数)
-//
-//   内核态: feature = (25,600 << 8) / 12,800,000
-//                   = 6,553,600 / 12,800,000
-//                   = 0.51 ≈ 0 (整数截断)
-//
-//   用户态: normalized = 0 / 256.0 = 0 (微小变化被截断)
-//
-//   注: 对于差值特征，需要更大的波动才能产生可感知的输出
-//       当 diff = 5000μs (10% 波动) 时:
-//       feature = (5000 × 256 << 8) / 12,800,000 = 25.6 ≈ 25
-//       normalized = 25 / 256 = 0.1 (合理的标准化值)
-//
-// 【极端情况验证】
-//   diff = slow_ema/256 (100%变化，即 50000μs)
-//   feature = (50000 << 8) / 12,800,000 = 1.0
-//   normalized = 1 / 256 = 0.004 (对于 raw/base 比值特征)
-//
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 第三部分：特征缩放与归一化参数
+ *
+ * 设计目标：
+ *   1. 内核态：所有特征使用统一缩放，输出范围一致
+ *   2. 用户态：归一化到合理范围，消除量纲差异
+ *   3. 神经网络：接收标准化输入，梯度均衡
+ *
+ * 缩放策略：
+ *   内核态公式：feature = (raw_diff << UNIFIED_SCALE_BITS) / base
+ *   用户态归一化：normalized = feature / FEATURE_NORM_DIVISOR
+ *
+ * 数值分析示例（RTT=50ms 场景）：
+ *   base = slow_ema = 50000 × 256 = 12,800,000（EMA 定点数）
+ *   当 diff = 5000μs（10% 波动）时：
+ *   feature = (5000 × 256 << 8) / 12,800,000 ≈ 25
+ *   normalized = 25 / 256 = 0.1（合理的标准化值）
+ * -------------------------------------------------------------------------- */
 
-// --- 内核态缩放参数 ---
-// ★ V-Max+ 量纲修复说明:
-//
-// 【背景】base = slow_ema 是定点×256格式 (即 raw_μs × 256)
-//
-// 【input[1,2,3] - 差值特征】
-//   deviation/velocity/accel 本身已是定点×256 (两个定点数的差)
-//   公式: (diff_fixed << 8) / base = (diff×256×256) / (raw×256) = diff×256/raw
-//   当 diff == raw 时: input = 256 ✓
-//
-// 【input[0] - 比值特征】
-//   raw_f1 是原始微秒，必须先转换为定点×256
-//   公式: (raw_f1×256 << 8) / base = (raw×256×256) / (raw×256) = 256
-//   当 raw == slow_ema_raw 时: input = 256 ✓
-//
-// 【用户态归一化】
-//   normalized = feature / 256.0
-//   当 input = 256 时: normalized = 1.0 ✓
-//
-#define UNIFIED_SCALE_BITS     8       // << 8  = × 256 (与 SCALE_FACTOR 一致)
-#define UNIFIED_SCALE_FACTOR   256     // 2^8
+/* 内核态缩放参数 */
+#define UNIFIED_SCALE_BITS     8       /* 左移 8 位 = 乘以 256 */
+#define UNIFIED_SCALE_FACTOR   256     /* 2^8 = 256 */
 
-// --- 用户态归一化参数 ---
-// 将内核特征除以此值，得到 [-128, 128] 左右的浮点范围
-// 再除以 128 可得到 [-1, 1] 的标准化范围
-#define FEATURE_NORM_DIVISOR   256.0f  // 归一化除数
+/* 用户态归一化参数 */
+#define FEATURE_NORM_DIVISOR   256.0f  /* 归一化除数 */
 
-// --- 钳位范围 ---
-// 使用 int16 安全范围，防止极端值溢出
-#define FEATURE_CLAMP_MAX      32767   // int16 最大值
-#define FEATURE_CLAMP_MIN      (-32768) // int16 最小值
+/* 特征钳位范围（使用 int16 安全范围）*/
+#define FEATURE_CLAMP_MAX      32767   /* int16 最大值 */
+#define FEATURE_CLAMP_MIN      (-32768) /* int16 最小值 */
 
-// --- 向后兼容 (deprecated) ---
+/* 向后兼容别名 */
 #define DYNAMICS_SCALE_BITS    UNIFIED_SCALE_BITS
 #define DYNAMICS_SCALE_FACTOR  UNIFIED_SCALE_FACTOR
 
-// ============================================================================
-// 第3部分: 五元组 (Flow Key) - Hash Map 的键
-// 用于唯一标识一条网络流
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 第四部分：五元组结构（Flow Key）
+ *
+ * 五元组是网络流的唯一标识，由源IP、目的IP、源端口、目的端口、协议号组成。
+ * 作为 Hash Map 的键，用于在多流并发场景下区分不同的网络连接。
+ * -------------------------------------------------------------------------- */
 
 struct flow_key {
-    unsigned int   saddr;    // 源 IP 地址
-    unsigned int   daddr;    // 目的 IP 地址
-    unsigned short sport;    // 源端口
-    unsigned short dport;    // 目的端口
-    unsigned char  proto;    // 协议号 (6=TCP, 17=UDP)
-    unsigned char  pad[3];   // 内存对齐填充 (确保结构体大小为 16 字节)
+    unsigned int   saddr;    /* 源 IP 地址 */
+    unsigned int   daddr;    /* 目的 IP 地址 */
+    unsigned short sport;    /* 源端口 */
+    unsigned short dport;    /* 目的端口 */
+    unsigned char  proto;    /* 协议号（6=TCP, 17=UDP）*/
+    unsigned char  pad[3];   /* 内存对齐填充（确保结构体大小为 16 字节）*/
 };
 
-// ============================================================================
-// 第4部分: 流上下文状态 (Per-Flow Context)
-// 存储在 Hash Map 中，每条流独立维护
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 第五部分：流上下文状态（Per-Flow Context）
+ *
+ * 每条网络流都有独立的状态上下文，存储在 Hash Map 中。
+ * 包含 EMA 滤波器状态、时间戳、缓存的预测结果等信息。
+ * -------------------------------------------------------------------------- */
 
 struct flow_ctx {
-    // 通用 EMA 状态 (TCP/UDP 共用)
-    unsigned int ema_feature1;  // TCP: SRTT的EMA / UDP: Interval的EMA
-    unsigned int ema_feature2;  // TCP: CWND的EMA / UDP: Size的EMA
-    unsigned int ema_jitter;    // 抖动的 EMA
-    unsigned long long last_ts; // 上次发包时间戳 (纳秒)
+    /* 通用 EMA 状态（TCP/UDP 共用）*/
+    unsigned int ema_feature1;  /* TCP: SRTT 的 EMA / UDP: 包间隔的 EMA */
+    unsigned int ema_feature2;  /* TCP: CWND 的 EMA / UDP: 包大小的 EMA */
+    unsigned int ema_jitter;    /* 抖动的 EMA */
+    unsigned long long last_ts; /* 上次发包时间戳（纳秒）*/
 
-    // TCP 专用: ACK 反馈追踪
-    unsigned int last_retrans;  // 上次记录的重传总数
-                                // 当 current > last 时，说明发生了真实丢包
+    /* TCP 专用：ACK 反馈追踪 */
+    unsigned int last_retrans;  /* 上次记录的重传总数（用于检测真实丢包）*/
 
-    // V-Max 特性: 自适应采样缓存
-    unsigned long long last_inference_ts;  // 上次 AI 推理时间戳 (纳秒)
-    int cached_prob;                       // 缓存的预测结果 (0-100)
+    /* 自适应采样缓存 */
+    unsigned long long last_inference_ts;  /* 上次 AI 推理时间戳（纳秒）*/
+    int cached_prob;                       /* 缓存的预测结果（0-100）*/
 
-    // 状态标志
-    unsigned char init_done;    // 是否已初始化
-    unsigned char pad[3];       // 内存对齐
+    /* 状态标志 */
+    unsigned char init_done;    /* 是否已完成初始化 */
+    unsigned char pad[3];       /* 内存对齐 */
 
-    // === V-Max+ 新增: 三线 EMA 系统 ===
-    // 用于构建动力学特征 (位置、速度、加速度)
-    unsigned int fast_ema;      // 快线 EMA (α=0.5) - 瞬时位置，几乎无滞后
-    unsigned int mid_ema;       // 中线 EMA (α=0.1) - 短期趋势，滤除高频噪声
-    unsigned int slow_ema;      // 慢线 EMA (α=0.01) - 物理基准，极其稳定
+    /* 三线 EMA 系统（用于构建动力学特征）*/
+    unsigned int fast_ema;      /* 快线 EMA（α=0.5）- 瞬时位置 */
+    unsigned int mid_ema;       /* 中线 EMA（α=0.1）- 短期趋势 */
+    unsigned int slow_ema;      /* 慢线 EMA（α=0.01）- 物理基准 */
 
-    // === V-Max+ 新增: 动力学状态 ===
-    int last_velocity;          // 上一次的速度值 (用于计算加速度)
-                                // Velocity = Mid - Slow
-                                // Accel = Velocity - LastVelocity
+    /* 动力学状态 */
+    int last_velocity;          /* 上一次的速度值（用于计算加速度）*/
 
-    // === P8修复: Per-Flow 控制状态 (原 ctrl_map) ===
-    // 解决跨流串味问题：每条流独立维护 EWMA 平滑状态
-    int smooth_risk;            // EWMA 平滑后的风险概率 (0-100)
+    /* 控制状态（每流独立维护）*/
+    int smooth_risk;            /* EWMA 平滑后的风险概率（0-100）*/
 };
 
-// ============================================================================
-// 第5部分: 策略控制
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 第六部分：策略控制
+ *
+ * 定义了系统的动作模式和控制策略，由用户态配置后下发到内核态。
+ * -------------------------------------------------------------------------- */
 
 enum ActionType {
-    ACTION_MONITOR_ONLY = 0, // 仅监控
-    ACTION_QOS_VIP      = 1, // QoS 提权
-    ACTION_DUAL_SEND    = 2  // 双发冗余 (预留)
+    ACTION_MONITOR_ONLY = 0, /* 仅监控，不干预 */
+    ACTION_QOS_VIP      = 1, /* QoS 提权（修改 DSCP 字段）*/
+    ACTION_DUAL_SEND    = 2  /* 双发冗余（预留）*/
 };
 
 struct control_policy {
-    int action_mode;      // 动作模式
-    int threshold_high;   // 风险阈值
-    int enable_ai;        // AI 开关
-    int sample_rate;      // 采样率
+    int action_mode;      /* 动作模式（见 ActionType 枚举）*/
+    int threshold_high;   /* 风险阈值（超过此值触发干预）*/
+    int enable_ai;        /* AI 开关（1=启用，0=禁用）*/
+    int sample_rate;      /* 采样率（百分比）*/
 };
 
-// 默认值
+/* 默认配置值 */
 #define DEFAULT_ACTION_MODE    ACTION_QOS_VIP
 #define DEFAULT_THRESHOLD_HIGH 60
 #define DEFAULT_ENABLE_AI      1
 #define DEFAULT_SAMPLE_RATE    5
 
-// 热身配置
-#define WARMUP_SAMPLE_RATE     50
-#define WARMUP_TARGET_SAMPLES  300
+/* 热身期配置（收集初始训练样本）*/
+#define WARMUP_SAMPLE_RATE     50   /* 热身期采样率（更高以加速收集）*/
+#define WARMUP_TARGET_SAMPLES  300  /* 热身期目标样本数 */
 
-// ============================================================================
-// 第5.5部分: 上报速率限制 (Report Rate Limiting) ★ V-Max+ 特性
-// ============================================================================
-// 问题: 当 PPS 达到 100万时，每秒往用户态发 100万个结构体会导致 RingBuffer 溢出
-// 解决: 定义全局上报速率上限，超过后自动降低采样率
+/* --------------------------------------------------------------------------
+ * 第七部分：上报速率限制
+ *
+ * 在高 PPS（每秒包数）场景下，如果每个包都上报训练样本，会导致 Ring Buffer
+ * 溢出。通过设置全局上报速率上限，将上报频率控制在用户态处理能力范围内。
+ * -------------------------------------------------------------------------- */
 
-// 最大上报速率 (样本/秒): 用户态处理能力上限
-// 10000 样本/秒 ≈ 每秒 400KB 数据量 (每样本约 40 字节)
-// 用户态以 100Hz 轮询，每次最多处理 100 个样本
+/* 最大上报速率（样本/秒）*/
 #define MAX_REPORT_RATE_PER_SEC    10000
 
-// 上报计数重置间隔 (纳秒): 1秒 = 1,000,000,000 ns
+/* 上报计数重置间隔（纳秒）：1秒 */
 #define REPORT_RATE_RESET_NS       1000000000ULL
 
-// 动态采样率计算:
-// 当 PPS > MAX_REPORT_RATE / sample_rate 时，自动降低采样率
-// 例如: PPS=1M, MAX=10K, 则有效采样率 = 10K/1M = 1%
+/* --------------------------------------------------------------------------
+ * 第八部分：全局拥塞态势结构体
+ *
+ * 为解决多线程竞态条件，将全局状态拆分为三个独立结构体：
+ *   - probe_ctx：由 ProbeManager 线程独占写入
+ *   - budget_config：由用户态写入，内核态只读
+ *   - budget_status：由内核态写入，用户态只读
+ * -------------------------------------------------------------------------- */
 
-// ============================================================================
-// 第6部分: 全局拥塞态势 (Omega特性 - 侧信道探测结果)
-// ============================================================================
-// 【修复】拆分为三个独立结构体，解决多线程竞争导致的数据覆盖问题
-// - probe_ctx: 由 ProbeManager 线程独占写入
-// - budget_ctx: 由 BudgetManager 线程独占写入
-// - report_ctx: 由内核 BPF 程序独占写入 (原子操作)
-// ============================================================================
-
-// === 探测上下文 (ProbeManager 线程独占) ===
-// 用途: 存储侧信道探测结果，供 UDP 流参考全局拥塞态势
+/* 探测上下文（ProbeManager 线程独占写入）*/
 struct probe_ctx {
-    unsigned int congestion_level;   // 全局拥塞指数 (0-100)
-    unsigned int probe_rtt_us;       // 最近一次探测RTT (微秒)
-    unsigned int baseline_rtt_us;    // 动态基准线RTT (微秒)
-    unsigned long long last_update;  // 最后更新时间戳 (纳秒)
-    unsigned char probe_tier;        // 当前探测层级 (1/2/3)
-    unsigned char pad[7];            // 内存对齐
+    unsigned int congestion_level;   /* 全局拥塞指数（0-100）*/
+    unsigned int probe_rtt_us;       /* 最近一次探测 RTT（微秒）*/
+    unsigned int baseline_rtt_us;    /* 动态基准线 RTT（微秒）*/
+    unsigned long long last_update;  /* 最后更新时间戳（纳秒）*/
+    unsigned char probe_tier;        /* 当前探测层级（1/2/3）*/
+    unsigned char pad[7];            /* 内存对齐 */
 
-    // === UDP Ground Truth 可靠性增强 ===
-    unsigned int tcp_rtt_us;         // TCP 探测 RTT (微秒)
-    unsigned int icmp_rtt_us;        // ICMP 探测 RTT (微秒)
-    unsigned char confidence_pct;    // 探测置信度 (0-100%)
-    unsigned char pad2[3];           // 内存对齐
+    /* 多协议交叉验证字段 */
+    unsigned int tcp_rtt_us;         /* TCP 探测 RTT（微秒）*/
+    unsigned int icmp_rtt_us;        /* ICMP 探测 RTT（微秒）*/
+    unsigned char confidence_pct;    /* 探测置信度（0-100%）*/
+    unsigned char pad2[3];           /* 内存对齐 */
 };
 
-// ============================================================================
-// 竞态条件修复：预算上下文拆分为两个独立结构体
-// 问题根源：用户态和内核态同时读写导致 ecn_trigger_ts 被覆盖
-// 解决方案：控制面与数据面分离 (Separation of Control Plane and Data Plane)
-// ============================================================================
-
-// === 预算配置上下文 (用户态写 -> 内核态读) ===
-// 用途: Control Plane - 用户态计算好配额后单向推送到内核
-// 特性: 内核只读，永不回写，消除竞态
+/* 预算配置上下文（用户态写入，内核态只读）*/
 struct budget_config {
-    unsigned char clone_disabled;         // 紧急禁用标志 (熔断) - Layer 3
-    unsigned char force_fuse_trip;        // 用户态强制熔断 (用于调试/紧急情况)
-    unsigned char pad[2];                 // 内存对齐
-    unsigned int retrans_rate_limit;      // 重传速率阈值 (次/秒)
-    unsigned long long clone_budget_bytes; // 每周期克隆配额（字节）
+    unsigned char clone_disabled;         /* 紧急禁用标志（熔断状态）*/
+    unsigned char force_fuse_trip;        /* 强制熔断标志（用于调试）*/
+    unsigned char pad[2];                 /* 内存对齐 */
+    unsigned int retrans_rate_limit;      /* 重传速率阈值（次/秒）*/
+    unsigned long long clone_budget_bytes; /* 每周期克隆配额（字节）*/
 };
 
-// === 预算状态上下文 (内核态写 -> 用户态读) ===
-// 用途: Data Plane - 内核发生拥塞时原子更新，用户态只读取用于统计
-// 特性: 用户态只读，永不回写，消除竞态
+/* 预算状态上下文（内核态写入，用户态只读）*/
 struct budget_status {
-    unsigned long long ecn_trigger_ts;    // ECN 触发时间戳 (用于状态机) - Layer 2
-    unsigned long long last_clone_ts;     // 上次克隆时间戳 (用于统计)
-    unsigned int recent_retrans_count;    // 近期重传计数 (用于监控)
-    unsigned int pad;                     // 内存对齐
+    unsigned long long ecn_trigger_ts;    /* ECN 触发时间戳（用于状态机）*/
+    unsigned long long last_clone_ts;     /* 上次克隆时间戳（用于统计）*/
+    unsigned int recent_retrans_count;    /* 近期重传计数（用于监控）*/
+    unsigned int pad;                     /* 内存对齐 */
 };
 
-// === 上报速率限制上下文 (内核 BPF 独占写入) ===
-// 用途: 控制 RingBuffer 上报速率，防止高 PPS 下溢出
-// 注意: 使用原子操作 (__sync_fetch_and_add) 更新
+/* 上报速率限制上下文（内核 BPF 独占写入）*/
 struct report_ctx {
-    unsigned int report_count;            // 当前周期已上报样本数
-    unsigned int pad;                     // 内存对齐
-    unsigned long long report_reset_ts;   // 上次重置计数器的时间戳 (纳秒)
+    unsigned int report_count;            /* 当前周期已上报样本数 */
+    unsigned int pad;                     /* 内存对齐 */
+    unsigned long long report_reset_ts;   /* 上次重置计数器的时间戳（纳秒）*/
 };
 
-// === 向后兼容: 保留 global_ctx 别名 (deprecated) ===
-// 警告: 此结构体已废弃，仅用于过渡期兼容
-// 新代码应使用 probe_ctx / budget_ctx / report_ctx
+/* 向后兼容结构体（已废弃，仅用于过渡期）*/
 struct global_ctx {
-    unsigned int congestion_level;   // 全局拥塞指数 (0-100)
-    unsigned int probe_rtt_us;       // 最近一次探测RTT (微秒)
-    unsigned int baseline_rtt_us;    // 动态基准线RTT (微秒)
-    unsigned long long last_update;  // 最后更新时间戳 (纳秒)
-    unsigned char probe_tier;        // 当前探测层级 (1/2/3)
-    unsigned char clone_disabled;    // 紧急禁用标志 (熔断)
-    unsigned char pad[2];            // 内存对齐
-
-    // === 三层防线字段 ===
-    unsigned long long clone_budget;      // 剩余克隆配额（字节）
-    unsigned long long budget_reset_ts;   // 上次配额重置时间 (纳秒)
-    unsigned long long ecn_trigger_ts;    // ECN 触发时间戳 (用于状态机)
-    unsigned int retrans_rate;            // 重传速率 (次/秒)
-
-    // === UDP Ground Truth 可靠性增强 ===
-    unsigned int tcp_rtt_us;              // TCP 探测 RTT (微秒)
-    unsigned int icmp_rtt_us;             // ICMP 探测 RTT (微秒)
-    unsigned char confidence_pct;         // 探测置信度 (0-100%)
-    unsigned char pad2[3];                // 内存对齐
-
-    // === V-Max+ 新增: 上报速率限制 ===
-    unsigned int report_count;            // 当前周期已上报样本数
-    unsigned long long report_reset_ts;   // 上次重置计数器的时间戳 (纳秒)
+    unsigned int congestion_level;
+    unsigned int probe_rtt_us;
+    unsigned int baseline_rtt_us;
+    unsigned long long last_update;
+    unsigned char probe_tier;
+    unsigned char clone_disabled;
+    unsigned char pad[2];
+    unsigned long long clone_budget;
+    unsigned long long budget_reset_ts;
+    unsigned long long ecn_trigger_ts;
+    unsigned int retrans_rate;
+    unsigned int tcp_rtt_us;
+    unsigned int icmp_rtt_us;
+    unsigned char confidence_pct;
+    unsigned char pad2[3];
+    unsigned int report_count;
+    unsigned long long report_reset_ts;
 };
 
-// 探测配置
-#define PROBE_INTERVAL_MS      500   // 探测间隔 (毫秒)
-#define PROBE_TIMEOUT_MS       500   // 探测超时 (毫秒)
-#define PROBE_FAIL_THRESHOLD   3     // 连续失败切换阈值
-#define DELTA_MAX_US           50000 // 最大有效Delta (50ms)
+/* 探测配置参数 */
+#define PROBE_INTERVAL_MS      500   /* 探测间隔（毫秒）*/
+#define PROBE_TIMEOUT_MS       500   /* 探测超时（毫秒）*/
+#define PROBE_FAIL_THRESHOLD   3     /* 连续失败切换阈值 */
+#define DELTA_MAX_US           50000 /* 最大有效 Delta（50ms）*/
 
-// ============================================================================
-// 第6.5部分: 神经弹性控制参数 (Neuro-Elastic Control Parameters)
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 第九部分：神经弹性控制参数
+ *
+ * 将 AI 的瞬时预测转换为平滑的控制信号，防止系统震荡。
+ * 借鉴控制理论中的 PID 控制器设计思想。
+ * -------------------------------------------------------------------------- */
 
-// EWMA 平滑因子 ALPHA: 决定系统"惯性"
-// 25/256 ≈ 0.1，新值只占10%权重，90%沿用旧值
-// 值越小，惯性越大，抗抖动能力越强
-#define CTRL_SMOOTH_ALPHA      25
+/* EWMA 平滑因子：决定系统"惯性"，值越小惯性越大 */
+#define CTRL_SMOOTH_ALPHA      25   /* α = 25/256 ≈ 0.1，90% 沿用旧值 */
 
-// 死区阈值: 低于此风险值不执行任何干预
-// 避免对低风险状态进行无意义的微操作
+/* 死区阈值：低于此风险值不执行任何干预 */
 #define CTRL_DEAD_ZONE         20
 
-// 最大克隆概率 (百分比)
-// 限制双发的最大比例，防止带宽过度消耗
+/* 最大克隆概率（百分比）*/
 #define CTRL_MAX_CLONE_PROB    80
 
-// 控制状态结构 [已废弃 - P8修复]
-// ⚠️ smooth_risk 已移至 flow_ctx，实现真正的 Per-Flow 控制
-// 此结构体仅为兼容性保留，ctrl_map 已删除
+/* 控制状态结构（已废弃，smooth_risk 已移至 flow_ctx）*/
 struct control_state {
-    int smooth_risk;          // [已移至 flow_ctx]
-    int last_clone_prob;      // [已删除 - 仅调试用]
-    unsigned long long last_update;  // [复用 flow_ctx.last_inference_ts]
+    int smooth_risk;
+    int last_clone_prob;
+    unsigned long long last_update;
 };
 
-// ============================================================================
-// 第6.6部分: V-Max 特性参数 (Elastic & Normalized)
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 第十部分：弹性归一化参数
+ * -------------------------------------------------------------------------- */
 
-// 弹性透支因子 (Overdraft Factor): 允许超发的百分比
-// 30 表示允许 1.3 倍的理论带宽，利用路由器 buffer 吸收突发
-#define OVERDRAFT_FACTOR       30
+/* 弹性透支因子：允许超发的百分比，利用路由器缓冲吸收突发 */
+#define OVERDRAFT_FACTOR       30   /* 允许 1.3 倍的理论带宽 */
 
-// 最小推理间隔 (纳秒): 同一条流两次 AI 推理的最小间隔
-// 10ms = 10,000,000 ns，限制推理频率最高 100Hz
-#define MIN_INFERENCE_INTERVAL_NS  10000000ULL
+/* 最小推理间隔（纳秒）：同一条流两次 AI 推理的最小间隔 */
+#define MIN_INFERENCE_INTERVAL_NS  10000000ULL  /* 10ms = 最高 100Hz */
 
-// 归一化基准值: 256 代表 100%（无变化）
-// 512 = 200%（恶化一倍），128 = 50%（改善一半）
+/* 归一化基准值：256 代表 100%（无变化）*/
 #define NORM_BASELINE          256
 
-// ============================================================================
-// 第6.7部分: 三层防线参数 (Congestion Collapse Protection)
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 第十一部分：三层防线参数
+ *
+ * 为防止克隆机制在网络拥塞时加剧问题，设计了三层安全防线：
+ *   Layer 1：Per-CPU 配额控制
+ *   Layer 2：ECN 冷却期（先警告后行动）
+ *   Layer 3：熔断机制（最后的安全阀）
+ * -------------------------------------------------------------------------- */
 
-// Layer 1: 全局克隆配额
-// 克隆配额占链路容量的百分比 (用于预算计算)
-#define CLONE_BUDGET_RATIO     10    // 每周期允许克隆 10% 的容量
+/* Layer 1：克隆配额占链路容量的百分比 */
+#define CLONE_BUDGET_RATIO     10
 
-// Layer 2: ECN 先行时间窗口
-// ECN 信号发出后，等待此时间再允许克隆 (纳秒)
-// 5ms = 5,000,000 ns，给 TCP 发送方一个预警窗口
-#define ECN_TO_CLONE_DELAY_NS  5000000ULL
+/* Layer 2：ECN 信号发出后的冷却期（纳秒）*/
+#define ECN_TO_CLONE_DELAY_NS  5000000ULL  /* 5ms */
 
-// Layer 3: 熔断阈值
-// 当重传速率超过此值（次/秒）时，立即禁用克隆
+/* Layer 3：熔断触发阈值（重传次数/秒）*/
 #define RETRANS_RATE_THRESHOLD 50
 
-// 熔断持续时间 (秒)
+/* 熔断持续时间（秒）*/
 #define CLONE_DISABLE_DURATION_S 10
 
-// 配额重置间隔 (毫秒) - 用户态定时器周期
+/* 配额重置间隔（毫秒）*/
 #define BUDGET_RESET_INTERVAL_MS 100
 
-// ============================================================================
-// 第6.8部分: 机械门控参数 (Mechanical Gating Parameters) ★ V-Max+ 特性
-// ============================================================================
-// 机械门控是一种快速路径优化，当网络处于稳态时跳过 AI 推理
-// 原理: 同时满足"无丢包 + 微小抖动 + 稳态趋势"时，判定为安全
+/* --------------------------------------------------------------------------
+ * 第十二部分：机械门控参数
+ *
+ * 机械门控是一种快速路径优化，当网络处于稳态时跳过 AI 推理。
+ * 判定条件：同时满足"无丢包 + 微小抖动 + 稳态趋势"时视为安全。
+ * -------------------------------------------------------------------------- */
 
-// 安全偏差阈值 (微秒): |Fast - Mid| < 此值视为无突变
-// 200μs 对应约 0.2ms 的抖动，属于正常范围
+/* 安全偏差阈值（微秒）：|Fast - Mid| < 此值视为无突变 */
 #define SAFE_DEVIATION_THRESHOLD_US  200
 
-// 安全速度阈值 (百分比): |Velocity| < 此值视为稳态
-// 5% 意味着 Mid 和 Slow 差距在 5% 以内
+/* 安全速度阈值（百分比）：|Velocity| < 此值视为稳态 */
 #define SAFE_VELOCITY_THRESHOLD_PCT  5
 
-// 门控统计索引 (用于 stats_map)
-#define STAT_GATING_FAST_PATH  20   // 走机械快速路径的包数
-#define STAT_GATING_SLOW_PATH  21   // 走 AI 慢速路径的包数
+/* 门控统计索引（用于 stats_map）*/
+#define STAT_GATING_FAST_PATH  20   /* 走机械快速路径的包数 */
+#define STAT_GATING_SLOW_PATH  21   /* 走 AI 慢速路径的包数 */
 
-// ============================================================================
-// 第7部分: 神经网络权重
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 第十三部分：神经网络权重结构
+ *
+ * 存储量化后的神经网络参数，使用 int16 定点数格式。
+ * 量化公式：int16_weight = float_weight × SCALE_FACTOR (256)
+ * -------------------------------------------------------------------------- */
 
 struct model_weights {
-    short w1[INPUT_DIM][HIDDEN_DIM];
-    short b1[HIDDEN_DIM];
-    short w2[HIDDEN_DIM][OUTPUT_DIM];
-    short b2[OUTPUT_DIM];
+    short w1[INPUT_DIM][HIDDEN_DIM];  /* 输入层到隐藏层权重 [5×8] */
+    short b1[HIDDEN_DIM];              /* 隐藏层偏置 [8] */
+    short w2[HIDDEN_DIM][OUTPUT_DIM];  /* 隐藏层到输出层权重 [8×1] */
+    short b2[OUTPUT_DIM];              /* 输出层偏置 [1] */
 };
 
-// ============================================================================
-// 第8部分: 训练样本 (升级版 - 带 Ground Truth)
-// ============================================================================
+/* --------------------------------------------------------------------------
+ * 第十四部分：训练样本结构
+ *
+ * 从内核态通过 Ring Buffer 传输到用户态的训练数据。
+ * 包含五维特征、预测值、真实标签和调试信息。
+ * -------------------------------------------------------------------------- */
 
 struct train_sample {
-    int features[INPUT_DIM];  // 5维特征 (见INPUT_DIM注释)
-    int risk_score;           // 模型预测值
+    int features[INPUT_DIM];  /* 五维动力学特征 */
+    int risk_score;           /* 模型预测的风险值（0-100）*/
 
-    // 【核心升级】Ground Truth 标签
-    int ground_truth;         // 真实丢包标签:
-                              //   1  = 真实丢包 (基于 ACK/重传检测)
-                              //   0  = 正常传输
-                              //  -1  = 未知 (UDP使用全局拥塞指数作为软标签)
+    /* Ground Truth 标签 */
+    int ground_truth;         /* 真实丢包标签：
+                               *   1  = 真实丢包（基于 ACK/重传检测）
+                               *   0  = 正常传输
+                               *  -1  = 未知（UDP 使用全局拥塞指数作为软标签）*/
 
-    // === V-Max+ 新增: 机械门控标志 ===
-    // 用于解决"自证预言"问题：快速路径样本未经 AI 推理，需特殊处理
-    unsigned char is_fast_path;  // 1 = 走快速路径 (未经 AI 推理)
-                                 // 0 = 走慢速路径 (经过 AI 推理)
-    unsigned char pad_sample[3]; // 内存对齐
+    /* 机械门控标志 */
+    unsigned char is_fast_path;  /* 1 = 走快速路径（未经 AI 推理）*/
+    unsigned char pad_sample[3]; /* 内存对齐 */
 
-    // 调试信息
-    struct flow_key flow;     // 所属流的五元组
-    int debug_ema;            // EMA 值 (用于验证)
+    /* 调试信息 */
+    struct flow_key flow;     /* 所属流的五元组 */
+    int debug_ema;            /* EMA 值（用于验证）*/
 };
 
-#endif  // __COMMON_H__
+#endif  /* __COMMON_H__ */
 
-// ============================================================================
-// NetPredictor V-Max+ 架构说明:
-//
-// 1. 多流并发 (Per-Flow Context):
-//    - 使用 BPF_MAP_TYPE_HASH 存储每条流的独立状态
-//    - Key = 五元组 (saddr, daddr, sport, dport, proto)
-//    - 支持 4096+ 条并发连接
-//
-// 2. ACK 真实反馈 (Ground Truth):
-//    - 监控 TCP 协议栈的 total_retrans 字段
-//    - 当 current_retrans > last_retrans 时，确认发生真实丢包
-//
-// 3. TCP/UDP 双模引擎:
-//    - TCP: 白盒透视 (SRTT, CWND, Retrans, Pacing Rate)
-//    - UDP: 黑盒行为 (Interval, Size) + 全局拥塞情报
-//    - 统一映射到 5 维神经网络输入
-//
-// 4. BBR Pacing Rate (Ultimate 特性):
-//    - 读取 sk->sk_pacing_rate (物理带宽容量)
-//    - 用于区分"应用层假死"与"网络层真死"
-//
-// 5. 侧信道分层探测 (Omega 特性):
-//    - Tier 1: 同源TCP探测 (锁定游戏服务器IP)
-//    - Tier 2: 公网参考点 (阿里/114 DNS)
-//    - Tier 3: ICMP Ping (最后手段)
-//    - 基准线去偏: Δ = RTT - Baseline
-//
-// 6. 神经弹性控制 (Omega+ 特性):
-//    - EWMA 阻尼: 平滑 AI 输出，防止系统震荡
-//    - 连续映射: 从离散阈值升级为平滑函数
-//    - 等带宽守恒: Target = Capacity / (1 + Clone_Ratio)
-//    - 控制理论: 引入相位裕度，保证闭环稳定性
-//
-// 7. V-Max 弹性归一化 (V-Max 特性):
-//    - 比率归一化: Input = (Current * 256) / EMA，协议无关
-//    - 自适应采样: 每流每 10ms 最多一次推理，复用缓存
-//    - 弹性透支: 允许 30% 超发，利用路由器缓冲吸收突发
-//
-// 8. 混合动力学架构 (V-Max+ 特性) ★ 新增:
-//    - 三线 EMA 系统: Fast(α=0.5) / Mid(α=0.1) / Slow(α=0.01)
-//    - 动力学特征: Deviation(突变) / Velocity(速度) / Accel(加速度)
-//    - 机械门控: 稳态时跳过 AI 推理，90%+ 包走快速路径
-//    - 相空间分析: 区分周期性震荡、路由切换、真实拥塞
-//    - 五维动力学输入: 相对位置 / 突变强度 / 速度 / 加速度 / 管道容量
-// ============================================================================
+/*
+ * NetPredictor 系统架构说明
+ *
+ * 1. 多流并发（Per-Flow Context）
+ *    使用 BPF_MAP_TYPE_HASH 存储每条流的独立状态，支持 4096+ 条并发连接。
+ *    键为五元组（源IP、目的IP、源端口、目的端口、协议号）。
+ *
+ * 2. ACK 真实反馈（Ground Truth）
+ *    监控 TCP 协议栈的 total_retrans 字段，当计数增加时确认发生真实丢包。
+ *    这是内核级的物理事实，可作为训练标签。
+ *
+ * 3. TCP/UDP 双模引擎
+ *    TCP：白盒透视（SRTT、CWND、重传、Pacing Rate）
+ *    UDP：黑盒行为（包间隔、包大小）+ 全局拥塞情报
+ *    统一映射到 5 维神经网络输入。
+ *
+ * 4. BBR Pacing Rate 感知
+ *    读取 sk->sk_pacing_rate（物理带宽容量），
+ *    用于区分"应用层假死"与"网络层真死"。
+ *
+ * 5. 侧信道分层探测
+ *    Tier 1：同源 TCP 探测（锁定目标服务器 IP）
+ *    Tier 2：公网参考点（阿里 DNS、114 DNS）
+ *    Tier 3：ICMP Ping（最后手段）
+ *    基准线去偏：Δ = RTT - Baseline
+ *
+ * 6. 神经弹性控制
+ *    EWMA 阻尼：平滑 AI 输出，防止系统震荡
+ *    连续映射：从离散阈值升级为平滑函数
+ *    等带宽守恒：Target = Capacity / (1 + Clone_Ratio)
+ *
+ * 7. 弹性归一化
+ *    比率归一化：Input = (Current × 256) / EMA，实现协议无关性
+ *    自适应采样：每流每 10ms 最多一次推理，复用缓存
+ *    弹性透支：允许 30% 超发，利用路由器缓冲吸收突发
+ *
+ * 8. 混合动力学架构
+ *    三线 EMA 系统：Fast(α=0.5) / Mid(α=0.1) / Slow(α=0.01)
+ *    动力学特征：突变强度 / 速度 / 加速度
+ *    机械门控：稳态时跳过 AI 推理，90%+ 包走快速路径
+ *    相空间分析：区分周期性震荡、路由切换、真实拥塞
+ *    五维动力学输入：相对位置 / 突变强度 / 速度 / 加速度 / 管道容量
+ */
