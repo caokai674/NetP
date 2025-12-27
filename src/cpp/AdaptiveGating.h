@@ -379,12 +379,21 @@ private:
 
     /* ----------------------------------------------------------------------
      * 统计窗口
+     *
+     * 采用增量快照法：内核上报的是累计值，通过记录窗口起点快照计算增量。
+     * 这确保了分子（误判次数）和分母（快速路径次数）的时间窗口一致。
      * ---------------------------------------------------------------------- */
     uint64_t window_start_ns_ = 0;       /* 窗口起始时间 */
-    uint64_t window_miss_count_ = 0;     /* 窗口内误判次数 */
-    uint64_t window_slow_path_count_ = 0;/* 窗口内慢速路径次数 */
-    uint64_t window_total_packets_ = 0;  /* 窗口内总包数 */
-    uint64_t window_loss_count_ = 0;     /* 窗口内丢包数 */
+    uint64_t window_miss_count_ = 0;     /* 窗口内误判次数（事件驱动累加）*/
+    uint64_t window_slow_path_count_ = 0;/* 当前累计慢速路径次数 */
+    uint64_t window_total_packets_ = 0;  /* 当前累计总包数 */
+    uint64_t window_loss_count_ = 0;     /* 当前累计丢包数 */
+
+    /* 窗口起点快照（用于计算窗口内增量）*/
+    uint64_t snapshot_slow_path_ = 0;    /* 窗口起点的慢速路径累计值 */
+    uint64_t snapshot_total_packets_ = 0;/* 窗口起点的总包数累计值 */
+    uint64_t snapshot_loss_count_ = 0;   /* 窗口起点的丢包累计值 */
+    bool snapshot_initialized_ = false;  /* 快照是否已初始化 */
 
     /* ----------------------------------------------------------------------
      * 聚类分析器
@@ -395,16 +404,23 @@ public:
     /*
      * update_statistics - 更新内核统计数据
      *
-     * 从内核读取最新的统计数据，用于后续的自适应计算。
+     * 从内核读取最新的累计统计数据。首次调用时初始化快照，
+     * 确保第一个窗口的增量计算正确。
      */
     void update_statistics(uint64_t now_ns,
                           uint64_t gating_slow_path,
                           uint64_t total_packets,
                           uint64_t real_loss) {
-        if (window_start_ns_ == 0) {
+        /* 首次调用：初始化窗口起点和快照 */
+        if (!snapshot_initialized_) {
             window_start_ns_ = now_ns;
+            snapshot_slow_path_ = gating_slow_path;
+            snapshot_total_packets_ = total_packets;
+            snapshot_loss_count_ = real_loss;
+            snapshot_initialized_ = true;
         }
 
+        /* 保存当前累计值 */
         window_slow_path_count_ = gating_slow_path;
         window_total_packets_ = total_packets;
         window_loss_count_ = real_loss;
@@ -422,27 +438,37 @@ public:
      * adapt - 执行周期性自适应调整
      *
      * 建议每秒调用一次。该函数会：
-     *   1. 更新丢包率和门控比例的平滑估计
-     *   2. 重新计算目标误判率区间
-     *   3. 根据当前误判率调整阈值
-     *   4. 根据聚类分析调整衰减间隔
+     *   1. 计算窗口内增量（当前累计 - 快照）
+     *   2. 更新丢包率和门控比例的平滑估计
+     *   3. 重新计算目标误判率区间
+     *   4. 根据当前误判率调整阈值
+     *   5. 根据聚类分析调整衰减间隔
      */
     void adapt(uint64_t now_ns) {
         /* 检查是否达到自适应周期 */
         if (now_ns - window_start_ns_ < ADAPT_INTERVAL_NS) return;
-        if (window_slow_path_count_ < MIN_SAMPLES_FOR_ADAPT) return;
 
-        /* 更新丢包率估计（EMA 平滑）*/
-        if (window_total_packets_ > 0) {
-            double current_loss_rate = static_cast<double>(window_loss_count_) / window_total_packets_;
+        /* 计算窗口内增量（当前累计值 - 窗口起点快照）*/
+        uint64_t delta_total = window_total_packets_ - snapshot_total_packets_;
+        uint64_t delta_slow = window_slow_path_count_ - snapshot_slow_path_;
+        uint64_t delta_loss = window_loss_count_ - snapshot_loss_count_;
+
+        /* 防御性检查：避免整数下溢 */
+        uint64_t delta_fast = (delta_total >= delta_slow) ? (delta_total - delta_slow) : 0;
+
+        /* 样本数检查（使用增量）*/
+        if (delta_total < MIN_SAMPLES_FOR_ADAPT) return;
+
+        /* 更新丢包率估计（EMA 平滑，使用增量）*/
+        if (delta_total > 0) {
+            double current_loss_rate = static_cast<double>(delta_loss) / delta_total;
             smoothed_loss_rate_ = TARGET_RATE_ALPHA * current_loss_rate +
                                   (1 - TARGET_RATE_ALPHA) * smoothed_loss_rate_;
         }
 
-        /* 更新门控比例估计（EMA 平滑）*/
-        if (window_total_packets_ > 0) {
-            double fast_path = window_total_packets_ - window_slow_path_count_;
-            double current_gating_ratio = fast_path / window_total_packets_;
+        /* 更新门控比例估计（EMA 平滑，使用增量）*/
+        if (delta_total > 0) {
+            double current_gating_ratio = static_cast<double>(delta_fast) / delta_total;
             smoothed_gating_ratio_ = TARGET_RATE_ALPHA * current_gating_ratio +
                                      (1 - TARGET_RATE_ALPHA) * smoothed_gating_ratio_;
         }
@@ -471,11 +497,27 @@ public:
     double smoothed_loss_rate() const { return smoothed_loss_rate_; }
 
     /*
-     * current_miss_rate - 获取当前误判率（用于监控）
+     * current_miss_rate - 获取当前误判率（用于监控和自适应调整）
+     *
+     * 误判率 = 窗口内误判次数 / 窗口内快速路径次数
+     *
+     * 这是一个条件概率：P(丢包 | 走快速路径)
+     * 反映了门控快速路径决策的准确性。
      */
     double current_miss_rate() const {
-        if (window_slow_path_count_ == 0) return 0;
-        return static_cast<double>(window_miss_count_) / window_slow_path_count_;
+        if (!snapshot_initialized_) return 0;
+
+        /* 计算窗口内增量 */
+        uint64_t delta_total = window_total_packets_ - snapshot_total_packets_;
+        uint64_t delta_slow = window_slow_path_count_ - snapshot_slow_path_;
+
+        /* 防御性检查：避免整数下溢 */
+        uint64_t delta_fast = (delta_total >= delta_slow) ? (delta_total - delta_slow) : 0;
+
+        /* 无快速路径时，不可能有误判 */
+        if (delta_fast == 0) return 0;
+
+        return static_cast<double>(window_miss_count_) / delta_fast;
     }
 
 private:
@@ -585,12 +627,18 @@ private:
 
     /*
      * reset_window - 重置统计窗口
+     *
+     * 记录当前累计值作为新窗口的起点快照，
+     * 确保下一个窗口的增量计算正确。
      */
     void reset_window(uint64_t now_ns) {
         window_start_ns_ = now_ns;
         window_miss_count_ = 0;
-        /* 注意：slow_path_count、total_packets、loss_count 是内核累计值 */
-        /* 它们通过 update_statistics() 更新 */
+
+        /* 记录新窗口起点的累计值快照 */
+        snapshot_slow_path_ = window_slow_path_count_;
+        snapshot_total_packets_ = window_total_packets_;
+        snapshot_loss_count_ = window_loss_count_;
     }
 };
 

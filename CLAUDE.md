@@ -1,7 +1,3 @@
-# CLAUDE.md
-
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
 ## 项目概述
 
 NetPredictor V-Max+ 是一个基于 eBPF 的网络拥塞预测系统，采用内核态边缘智能架构。通过在 Linux 内核中运行轻量级神经网络，实时预测网络拥塞并主动采取补偿措施。
