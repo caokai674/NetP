@@ -97,6 +97,7 @@ public:
     std::atomic<uint64_t> loss_events{0};          /* 检测到的真实丢包事件数 */
     std::atomic<uint64_t> high_risk_events{0};     /* AI 预测为高风险的次数 */
     std::atomic<uint64_t> low_confidence_skips{0}; /* 因置信度过低而跳过训练的次数 */
+    std::atomic<uint64_t> label_stale_skips{0};    /* 因网络剧变导致标签过时跳过训练 */
     std::atomic<uint64_t> gating_misses{0};        /* 机械门控误判次数（漏报） */
     std::atomic<uint64_t> clone_blocked{0};        /* 克隆操作被三层防线拦截的次数 */
     std::atomic<uint64_t> fuse_triggers{0};        /* 熔断机制触发次数 */

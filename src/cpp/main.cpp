@@ -222,6 +222,9 @@ private:
     std::atomic<int> last_icmp_rtt_us{0}; /* 最近一次 ICMP 探测 RTT */
     std::atomic<int> confidence_score{50};/* 置信度（0-100）*/
 
+    /* 标签时效性字段 */
+    std::atomic<uint64_t> last_probe_time_us{0};  /* 上次探测完成时间（微秒）*/
+
     /*
      * compute_icmp_checksum - 计算 ICMP 校验和
      *
@@ -285,6 +288,31 @@ public:
 
     int get_confidence() const {
         return confidence_score.load();
+    }
+
+    /*
+     * get_label_freshness - 获取标签时效性因子
+     *
+     * 基于指数衰减模型计算探测结果的"新鲜度"。探测完成后时间越久，
+     * 结果越可能已过时。时间常数 τ 设为探测间隔，使得一个周期后
+     * 新鲜度衰减到约 37%。
+     *
+     * 返回值：[0.0, 1.0]，1.0 表示刚探测完，0.0 表示极度陈旧
+     */
+    float get_label_freshness() const {
+        using namespace std::chrono;
+        auto now_us = duration_cast<microseconds>(
+            steady_clock::now().time_since_epoch()).count();
+        uint64_t probe_time = last_probe_time_us.load();
+
+        /* 首次调用时探测尚未完成，返回低新鲜度 */
+        if (probe_time == 0) return 0.1f;
+
+        float elapsed_ms = (float)(now_us - probe_time) / 1000.0f;
+        if (elapsed_ms < 0) elapsed_ms = 0;
+
+        /* 指数衰减：τ = PROBE_INTERVAL_MS */
+        return expf(-elapsed_ms / (float)PROBE_INTERVAL_MS);
     }
 
     /*
@@ -497,6 +525,11 @@ public:
                 }
             }  /* 锁在这里释放 */
 
+            /* 更新探测完成时间戳（用于标签时效性计算）*/
+            using namespace std::chrono;
+            last_probe_time_us = duration_cast<microseconds>(
+                steady_clock::now().time_since_epoch()).count();
+
             update_kernel_map();
             usleep(PROBE_INTERVAL_MS * 1000);
         }
@@ -587,45 +620,75 @@ public:
     }
 
     /*
-     * sample - 动态重要性采样
+     * sample - 自适应重要性采样
      *
-     * 从缓冲区中采样指定数量的样本用于训练。采用动态重要性采样策略，
-     * 根据当前丢包率自动调整丢包样本的采样概率。
+     * 从缓冲区中采样指定数量的样本用于训练。解决类别不平衡问题：
+     * 网络正常时丢包事件稀少，按原始比例采样会导致模型学不到丢包特征。
      *
-     * 算法原理：
-     *   - 目标：使丢包样本在训练中的出现频率达到约 35%
-     *   - 方法：根据 pos_count/total 动态计算提升因子
-     *   - 上限：50%，防止过度采样导致负样本不足
+     * -------------------------------------------------------------------------
+     * 设计原理
+     * -------------------------------------------------------------------------
      *
-     * 示例：
-     *   - 1% 丢包率：提升因子 35，采样概率 35%
-     *   - 5% 丢包率：提升因子 7，采样概率 35%
-     *   - 10% 丢包率：提升因子 3.5，采样概率 35%
+     * 采用"软目标"策略，根据正样本池饱和度动态调整采样强度：
+     *
+     *   饱和度 = pos_count / POS_SLOTS  （正样本池填充程度 0~1）
+     *
+     *   - 饱和度高：说明近期丢包频繁，正样本充足，可以积极采样
+     *   - 饱和度低：说明丢包稀少，过度采样同一批样本会导致过拟合
+     *
+     * -------------------------------------------------------------------------
+     * 采样概率计算
+     * -------------------------------------------------------------------------
+     *
+     *   base_prob = TARGET_RATIO × (0.3 + 0.7 × 饱和度)
+     *   sample_prob = clamp(base_prob, 5%, 50%)
+     *
+     * 示例（TARGET_RATIO = 35%）：
+     *   饱和度 10%:  35% × (0.3 + 0.07) = 13%  ← 低丢包，温和采样
+     *   饱和度 50%:  35% × (0.3 + 0.35) = 23%  ← 中等丢包
+     *   饱和度 100%: 35% × (0.3 + 0.70) = 35%  ← 高丢包，达到目标
+     *
+     * -------------------------------------------------------------------------
+     * 边界保护
+     * -------------------------------------------------------------------------
+     *
+     *   - 下限 5%：保证正样本不被完全忽略
+     *   - 上限 50%：保证负样本（正常流量）有足够学习机会
      */
     std::vector<ReplaySample> sample(size_t batch_size) {
         std::vector<ReplaySample> result;
         if (count < batch_size) return result;
 
-        /* 动态计算采样概率 */
+        /* 自适应采样概率计算 */
         int sample_prob = 0;
         if (pos_count > 0) {
-            float pos_ratio = (float)pos_count / (float)(count + pos_count);
+            /* 正样本池饱和度：反映近期丢包频率 */
+            float saturation = (float)pos_count / (float)POS_SLOTS;
 
-            /* 计算需要的提升因子（上限 5x 防止极端情况）*/
+            /* 基于饱和度的软目标：饱和度越高，采样越积极 */
             constexpr float TARGET_RATIO = 0.35f;
-            constexpr float MAX_BOOST = 5.0f;
-            float boost_factor = (pos_ratio > 0.001f) ?
-                std::min(TARGET_RATIO / pos_ratio, MAX_BOOST) : MAX_BOOST;
+            constexpr float MIN_SCALE = 0.3f;   // 最低缩放因子（饱和度=0时）
+            float base_prob = TARGET_RATIO * (MIN_SCALE + (1.0f - MIN_SCALE) * saturation);
 
-            /* 最终采样概率（上限 50%）*/
-            sample_prob = std::min((int)(pos_ratio * boost_factor * 100.0f), 50);
+            /* 概率边界保护 */
+            constexpr int MIN_PROB = 5;   // 下限：保证正样本不被忽略
+            constexpr int MAX_PROB = 50;  // 上限：保证负样本学习机会
+            sample_prob = std::clamp((int)(base_prob * 100.0f), MIN_PROB, MAX_PROB);
         }
 
         for (size_t i = 0; i < batch_size; i++) {
             if (pos_count > 0 && (rand() % 100) < sample_prob) {
-                result.push_back(pos_buffer[rand() % pos_count]);
+                /* 正样本池：时间衰减采样，倾向较新样本 */
+                size_t r1 = rand() % pos_count;
+                size_t r2 = rand() % pos_count;
+                size_t age = (r1 < r2) ? r1 : r2;
+                result.push_back(pos_buffer[(pos_head - 1 - age + POS_SLOTS) % POS_SLOTS]);
             } else {
-                result.push_back(buffer[rand() % count]);
+                /* 主缓冲区：时间衰减采样，倾向较新样本 */
+                size_t r1 = rand() % count;
+                size_t r2 = rand() % count;
+                size_t age = (r1 < r2) ? r1 : r2;
+                result.push_back(buffer[(head - 1 - age + CAPACITY) % CAPACITY]);
             }
         }
         return result;
@@ -867,42 +930,65 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
         }
     } else if (s->flow.proto == 17 && g_probe) {
         /*
-         * UDP: 使用探测结果作为软标签 + 置信度加权
+         * UDP: 使用探测结果作为软标签 + 双因子置信度模型
+         *
+         * 问题：探测间隔 500ms，但网络拥塞可能在毫秒级变化，导致标签滞后。
+         *
+         * 解决方案 - 双因子置信度模型：
+         *   1. 时间新鲜度：探测结果越陈旧，权重越低（指数衰减）
+         *   2. 状态稳定性：网络变化越剧烈，权重越低（利用加速度/突变强度）
          *
          * 关键：训练时将 input[4] 置零，阻断身份映射泄漏。
-         * 因为 input[4] 来自 ProbeManager，target 也来自 ProbeManager，
-         * 如果不置零，神经网络会学到直接拷贝 input[4] 到输出。
          */
         target = (float)g_probe->get_congestion_index();
         int confidence = g_probe->get_confidence();
 
-        if (confidence > 30) {
-            do_train = true;
+        /* 因子1：时间新鲜度（指数衰减，τ = 500ms）*/
+        float freshness = g_probe->get_label_freshness();
 
-            /* 创建训练用的特征副本，将 input[4] 置零 */
-            float train_input[INPUT_DIM];
-            for (int i = 0; i < INPUT_DIM - 1; i++) {
-                train_input[i] = input[i];
-            }
-            train_input[4] = 0.0f;
+        /* 因子2：状态稳定性（基于样本自身的动力学特征）*/
+        float accel = fabsf(input[3]);   /* 加速度：网络趋势变化速度 */
+        float jolt = fabsf(input[1]);    /* 突变强度：瞬时偏离程度 */
+        constexpr float INSTABILITY_SCALE = 5.0f;  /* 阈值 0.2 的倒数 */
+        float stability = 1.0f / (1.0f + (accel + jolt) * INSTABILITY_SCALE);
 
-            /* 置信度加权：降低学习率 */
-            float confidence_factor = confidence / 100.0f;
-            float original_lr = nn_engine->learning_rate;
-            nn_engine->learning_rate *= confidence_factor;
-
-            replay_buffer.add(train_input, target);
-            nn_engine->train(train_input, target);
-
-            nn_engine->learning_rate = original_lr;
-            train_count++;
-
+        /* 硬门控：网络剧变时禁止训练（避免错误方向的学习）*/
+        if (stability < 0.25f) {
             if (g_dashboard) {
-                g_dashboard->train_count = train_count;
+                g_dashboard->label_stale_skips++;
             }
+            /* 跳过训练，但不 return，继续后续逻辑 */
         } else {
-            if (g_dashboard) {
-                g_dashboard->low_confidence_skips++;
+            /* 综合置信度 = 基础置信度 × 时间新鲜度 × 状态稳定性 */
+            float total_confidence = (confidence / 100.0f) * freshness * stability;
+
+            if (total_confidence > 0.1f) {
+                do_train = true;
+
+                /* 创建训练用的特征副本，将 input[4] 置零 */
+                float train_input[INPUT_DIM];
+                for (int i = 0; i < INPUT_DIM - 1; i++) {
+                    train_input[i] = input[i];
+                }
+                train_input[4] = 0.0f;
+
+                /* 使用综合置信度调整学习率 */
+                float original_lr = nn_engine->learning_rate;
+                nn_engine->learning_rate *= total_confidence;
+
+                replay_buffer.add(train_input, target);
+                nn_engine->train(train_input, target);
+
+                nn_engine->learning_rate = original_lr;
+                train_count++;
+
+                if (g_dashboard) {
+                    g_dashboard->train_count = train_count;
+                }
+            } else {
+                if (g_dashboard) {
+                    g_dashboard->low_confidence_skips++;
+                }
             }
         }
     }
@@ -919,10 +1005,10 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
         constexpr size_t REPLAY_BATCH_SIZE = 4;
         auto batch = replay_buffer.sample(REPLAY_BATCH_SIZE);
 
-        /* 4. 训练历史样本（使用较小学习率，避免过拟合历史）*/
+        /* 4. 训练历史样本（使用较小学习率，保证当前样本主导）*/
         if (!batch.empty()) {
             float old_lr = nn_engine->learning_rate;
-            nn_engine->learning_rate *= 0.5f;
+            nn_engine->learning_rate *= 0.2f;  // 4 × 0.2 = 0.8 < 1.0
 
             for (const auto& sample : batch) {
                 nn_engine->train(sample.features, sample.target);
@@ -931,6 +1017,7 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
             nn_engine->learning_rate = old_lr;
         }
 
+        /* 样本计数（非训练步数，用于控制权重同步频率）*/
         train_count++;
 
         if (g_dashboard) {
