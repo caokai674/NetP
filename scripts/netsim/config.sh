@@ -34,7 +34,7 @@ get_probe_target() {
     if [ "$iface" = "lo" ]; then
         echo "127.0.0.1"
     else
-        echo "8.8.8.8"
+        echo "114.114.114.114"
     fi
 }
 

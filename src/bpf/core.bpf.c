@@ -96,7 +96,7 @@ struct {
  * Map 2: 神经网络权重表
  *
  * 存储量化后的神经网络参数，包括：
- *   - w1[5][8]: 输入层到隐藏层的权重矩阵
+ *   - w1[6][8]: 输入层到隐藏层的权重矩阵
  *   - b1[8]:    隐藏层偏置向量
  *   - w2[8][1]: 隐藏层到输出层的权重矩阵
  *   - b2[1]:    输出层偏置
@@ -108,7 +108,7 @@ struct {
  *
  * 但实际风险极低：
  *   1. 更新频率低：每 50 次训练才同步一次，约每秒 1-2 次
- *   2. 时间窗口小：114 字节的 memcpy 耗时不到 100 纳秒
+ *   2. 时间窗口小：130 字节的 memcpy 耗时不到 100 纳秒
  *   3. 碰撞概率低：必须恰好在此纳秒窗口内执行推理，概率 < 0.001%
  *   4. 影响可控：最多导致单次推理结果异常，下一个包立即恢复正常
  *
@@ -320,6 +320,29 @@ struct {
 } clone_budget_percpu SEC(".maps");
 
 /* --------------------------------------------------------------------------
+ * 超慢线 EMA 时间加权衰减表
+ * --------------------------------------------------------------------------
+ *
+ * 传统 EMA 的问题：假设固定的采样间隔，低流量时收敛极慢（甚至永远无法收敛）。
+ *
+ * 时间加权的物理意义：
+ *   连续时间 EMA 的正确离散化是 ΔX = α × Δt × (x - X)。
+ *   包间隔越长，给新值更大的权重，相当于"补偿"缺失的虚拟包。
+ *
+ * 查找表设计：
+ *   索引 = min(delta_ms / 100, 15)
+ *   值 = 右移位数（shift 越小，α 越大，收敛越快）
+ *
+ * 收敛特性：
+ *   - 高流量（<100ms）：shift=10, α=1/1024, ~1000 包收敛, ~10 秒
+ *   - 中流量（500ms）： shift=8,  α=1/256,  ~250 包收敛,  ~2 分钟
+ *   - 低流量（≥1s）：   shift=6,  α=1/64,   ~64 包收敛,   ~1 分钟
+ */
+static const __u8 ultra_slow_shift[16] = {
+    10, 10, 9, 9, 8, 8, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6
+};
+
+/* --------------------------------------------------------------------------
  * 辅助函数
  * -------------------------------------------------------------------------- */
 
@@ -525,7 +548,7 @@ static __always_inline void trigger_ecn_with_timestamp(void) {
  *
  * 本节实现了一个 3 层全连接神经网络（MLP）的前向推理：
  *
- *   输入层（5 维）→ 隐藏层（8 维，ReLU 激活）→ 输出层（1 维，Sigmoid 激活）
+ *   输入层（6 维）→ 隐藏层（8 维，ReLU 激活）→ 输出层（1 维，Sigmoid 激活）
  *
  * 技术挑战与解决方案：
  *
@@ -548,7 +571,7 @@ static __always_inline void trigger_ecn_with_timestamp(void) {
  * 用于在 bpf_loop 回调函数之间传递状态
  */
 struct nn_loop_ctx {
-    int input[INPUT_DIM];       /* 5 维输入特征 */
+    int input[INPUT_DIM];       /* 6 维输入特征 */
     struct model_weights *w;    /* 模型权重指针 */
     int hidden[HIDDEN_DIM];     /* 隐藏层输出（8 维）*/
     s64 linear_out;             /* 输出层线性值（使用 s64 防止累加溢出）*/
@@ -563,7 +586,7 @@ struct nn_loop_ctx {
  *
  * 计算公式：hidden[h] = ReLU(Σ(input[i] × w1[i][h]) + b1[h])
  *
- * 由于 INPUT_DIM=5 较小，内部循环采用手动展开而非嵌套 bpf_loop，
+ * 由于 INPUT_DIM=6 较小，内部循环采用手动展开而非嵌套 bpf_loop，
  * 这样可以减少函数调用开销。
  */
 static long hidden_layer_cb(u32 h, void *ctx) {
@@ -574,12 +597,13 @@ static long hidden_layer_cb(u32 h, void *ctx) {
     /* 使用 s64 累加器防止溢出 */
     s64 sum = (s64)nn->w->b1[h];
 
-    /* 手动展开 5 维输入的内积计算 */
+    /* 手动展开 6 维输入的内积计算 */
     sum += ((s64)nn->input[0] * nn->w->w1[0][h]) >> 8;
     sum += ((s64)nn->input[1] * nn->w->w1[1][h]) >> 8;
     sum += ((s64)nn->input[2] * nn->w->w1[2][h]) >> 8;
     sum += ((s64)nn->input[3] * nn->w->w1[3][h]) >> 8;
     sum += ((s64)nn->input[4] * nn->w->w1[4][h]) >> 8;
+    sum += ((s64)nn->input[5] * nn->w->w1[5][h]) >> 8;  /* 基线漂移度 */
 
     /* ReLU 激活：负值置零，正值钳位防止极端情况 */
     if (sum < 0) sum = 0;
@@ -611,7 +635,7 @@ static long output_layer_cb(u32 h, void *ctx) {
 
 /*
  * run_neural_inference - 执行神经网络前向推理
- * @input: 5 维输入特征数组
+ * @input: 6 维输入特征数组
  * @w: 模型权重指针
  *
  * 返回值：0-100 的风险概率（经过 Sigmoid 激活）
@@ -632,6 +656,7 @@ int run_neural_inference(int *input, struct model_weights *w) {
     ctx.input[2] = input[2];
     ctx.input[3] = input[3];
     ctx.input[4] = input[4];
+    ctx.input[5] = input[5];  /* 基线漂移度 */
 
     /* 初始化隐藏层输出为零 */
     __builtin_memset(ctx.hidden, 0, sizeof(ctx.hidden));
@@ -875,7 +900,11 @@ int net_predictor(struct __sk_buff *skb) {
         ground_truth = -1;                /* UDP 无法直接感知丢包 */
     }
 
-    ctx->last_ts = now;
+    /*
+     * 注意：ctx->last_ts 的更新必须延后到超慢线计算之后！
+     * 超慢线使用时间加权衰减，需要准确的包间隔信息。
+     * 如果提前更新 last_ts，delta_ns 会永远为 0，导致时间加权失效。
+     */
 
     /*
      * 步骤 6：三线 EMA 信号处理系统
@@ -900,6 +929,7 @@ int net_predictor(struct __sk_buff *skb) {
         ctx->fast_ema = init_val;
         ctx->mid_ema = init_val;
         ctx->slow_ema = init_val;
+        ctx->ultra_slow_ema = init_val;  /* 超慢线与其他 EMA 同步初始化 */
         ctx->last_velocity = 0;
 
         ctx->ema_feature1 = raw_f1;
@@ -931,6 +961,36 @@ int net_predictor(struct __sk_buff *skb) {
     /* 慢线更新：α = 3/256 ≈ 0.01 */
     ctx->slow_ema = (((u64)raw_f1 << 8) * EMA_SLOW_ALPHA +
                      (u64)ctx->slow_ema * EMA_SLOW_INV_ALPHA) >> 8;
+
+    /* 超慢线更新：时间加权衰减
+     *
+     * 与固定 α 的传统 EMA 不同，超慢线根据包间隔动态调整衰减速度。
+     * 这是连续时间 EMA 的正确离散化，确保无论流量高低都能正确收敛。
+     */
+    {
+        /* 计算包间隔（带时间回拨保护）*/
+        u64 delta_ns_ultra;
+        if (now >= ctx->last_ts) {
+            delta_ns_ultra = now - ctx->last_ts;
+        } else {
+            /* 时间回拨保护：使用默认间隔（100ms）
+             * 保守策略：避免因时间异常导致超慢线剧烈波动
+             */
+            delta_ns_ultra = 100000000ULL;  /* 100ms */
+        }
+        if (delta_ns_ultra == 0) delta_ns_ultra = 1000;  /* 防止除零 */
+
+        u64 delta_ms = delta_ns_ultra / 1000000;
+        u32 idx = (u32)(delta_ms / 100);
+        if (idx > 15) idx = 15;
+
+        __u8 shift = ultra_slow_shift[idx];
+        s64 diff = (s64)((u64)raw_f1 << 8) - (s64)ctx->ultra_slow_ema;
+        ctx->ultra_slow_ema = (u32)((s64)ctx->ultra_slow_ema + (diff >> shift));
+    }
+
+    /* 所有依赖旧时间戳的计算完成后，更新 last_ts */
+    ctx->last_ts = now;
 
     /*
      * 步骤 6.2：动力学特征计算
@@ -1002,17 +1062,18 @@ int net_predictor(struct __sk_buff *skb) {
     }
 
     /*
-     * 步骤 8：神经网络输入装载（五维动力学输入）
+     * 步骤 8：神经网络输入装载（六维动力学输入）
      *
      * 将提取的特征转换为神经网络的输入格式。所有特征都相对于慢线 EMA
      * （物理基准）进行归一化，实现协议无关性。
      *
-     * 五维输入：
-     *   Input[0]: 相对位置 - 当前水位相对于物理基准
-     *   Input[1]: 突变强度 - 高频噪声或突发干扰
-     *   Input[2]: 速度     - 拥塞恶化或缓解趋势
-     *   Input[3]: 加速度   - 预测拐点的关键
-     *   Input[4]: 管道容量 - TCP 使用 Pacing Rate，UDP 置零
+     * 六维输入：
+     *   Input[0]: 相对位置   - 当前水位相对于物理基准
+     *   Input[1]: 突变强度   - 高频噪声或突发干扰
+     *   Input[2]: 速度       - 拥塞恶化或缓解趋势
+     *   Input[3]: 加速度     - 预测拐点的关键
+     *   Input[4]: 管道容量   - TCP 使用 Pacing Rate，UDP 置零
+     *   Input[5]: 基线漂移度 - 慢线相对于超慢线的偏离程度
      */
     int input[INPUT_DIM];
 
@@ -1069,6 +1130,24 @@ int net_predictor(struct __sk_buff *skb) {
     } else {
         /* UDP：保持与训练端一致，置零 */
         input[4] = 0;
+    }
+
+    /* Input[5]: 基线漂移度
+     *
+     * 计算慢线相对于超慢线的偏离程度，用于检测分钟级的基线漂移。
+     * 正值表示当前基线高于长期基准（可能是路由变化、跨国链路拥塞）。
+     * 负值表示当前基线低于长期基准（网络状况改善）。
+     *
+     * 公式：drift = (slow_ema - ultra_slow_ema) / ultra_slow_ema
+     */
+    {
+        int ultra_base = (int)ctx->ultra_slow_ema;
+        if (ultra_base < 256) ultra_base = 256;  /* 防止除零 */
+
+        s64 drift = (s64)ctx->slow_ema - (s64)ctx->ultra_slow_ema;
+        int sign = (drift >= 0) ? 1 : -1;
+        u32 abs_drift = (drift >= 0) ? (u32)drift : (u32)(-drift);
+        input[5] = sign * (int)(((u64)abs_drift << UNIFIED_SCALE_BITS) / (u32)ultra_base);
     }
 
     /* 特征钳位：防止极端值导致溢出 */
@@ -1338,8 +1417,8 @@ char LICENSE[] SEC("license") = "GPL";
  *           无丢包 + 微小抖动 + 稳态趋势 → 快速路径
  *           否则 → AI 慢速路径
  *
- *   步骤 8: 五维动力学输入
- *           相对位置、突变强度、速度、加速度、管道容量
+ *   步骤 8: 六维动力学输入
+ *           相对位置、突变强度、速度、加速度、管道容量、基线漂移度
  *
  *   步骤 9: 神经网络推理
  *           定点数量化 MLP，纳秒级推理

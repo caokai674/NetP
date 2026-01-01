@@ -298,21 +298,17 @@ apply_network_config() {
 
     # 执行
     eval "$cmd" 2>/dev/null || {
-        # Fallback: 简单模式
-        # 将 loss_level (0-100) 映射到合理的丢包率
-        # 修复：使用先乘后除避免整数除法精度丢失
-        # level 0-20 -> 0-3%, level 20-50 -> 3-8%, level 50-80 -> 8-15%, level 80-100 -> 15-25%
+        # Fallback: 简单模式（与 GE 稳态丢包率对齐）
         local fallback_loss=0
         if [ "$loss_level" -gt 0 ]; then
             if [ "$loss_level" -le 20 ]; then
-                fallback_loss=$((loss_level * 3 / 20))
+                fallback_loss=$((loss_level / 20))
             elif [ "$loss_level" -le 50 ]; then
-                # 修复：先乘后除
-                fallback_loss=$(( 3 + (loss_level - 20) * 50 / 300 ))
+                fallback_loss=$(( 1 + (loss_level - 20) * 5 / 30 ))
             elif [ "$loss_level" -le 80 ]; then
-                fallback_loss=$(( 8 + (loss_level - 50) * 70 / 300 ))
+                fallback_loss=$(( 6 + (loss_level - 50) * 29 / 30 ))
             else
-                fallback_loss=$(( 15 + (loss_level - 80) * 100 / 200 ))
+                fallback_loss=$(( 35 + (loss_level - 80) * 30 / 20 ))
             fi
         fi
         tc qdisc add dev "$iface" root netem \

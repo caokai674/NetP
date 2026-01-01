@@ -20,10 +20,12 @@
 #   international - 跨国链路（高延迟拥塞）
 #   datacenter    - 数据中心（微秒级突发）
 #   all           - 依次运行全部场景
+#   markov        - 马尔可夫随机场景（状态机驱动）
 #
 # 示例：
 #   sudo ./scripts/netsim.sh eth0 120 congestion
 #   sudo ./scripts/netsim.sh lo 60 burst
+#   sudo ./scripts/netsim.sh eth0 120 markov 7    # 马尔可夫场景，激烈程度7
 # =============================================================================
 
 set -e
@@ -48,12 +50,14 @@ UPDATE_INTERVAL=0.1  # 100ms 更新间隔
 INTERFACE="${1:-$DEFAULT_INTERFACE}"
 DURATION="${2:-$DEFAULT_DURATION}"
 SCENARIO="${3:-$DEFAULT_MODE}"
+MARKOV_INTENSITY="${4:-5}"  # 马尔可夫场景激烈程度（默认5）
 
 # 基础延迟（根据场景调整）
 case "$SCENARIO" in
     international) BASE_DELAY=150 ;;
     datacenter)    BASE_DELAY=1 ;;
     wifi)          BASE_DELAY=10 ;;
+    markov)        BASE_DELAY=50 ;;
     *)             BASE_DELAY=50 ;;
 esac
 
@@ -232,8 +236,112 @@ run_scenario() {
             "$LAST_RTT" \
             "$LAST_STATUS"
 
-        sleep $UPDATE_INTERVAL
+        # 动态间隔：从第二层 OU 获取；静态模式：固定 100ms
+        if [ "$DYNAMIC_MODE" = "1" ]; then
+            sleep $(get_current_interval)
+        else
+            sleep $UPDATE_INTERVAL
+        fi
     done
+}
+
+# =============================================================================
+# 运行马尔可夫随机场景
+# =============================================================================
+# 马尔可夫场景使用状态机驱动，状态转移遵循概率矩阵
+# 与预定义场景不同，这里的状态切换是随机的
+#
+run_markov_scenario() {
+    local scenario_duration="$1"
+    local intensity="$2"
+
+    # 加载马尔可夫模块
+    source "$SCRIPT_DIR/netsim/markov_states.sh"
+    source "$SCRIPT_DIR/netsim/markov_engine.sh"
+
+    local scenario_desc="马尔可夫随机场景 (激烈程度: $intensity)"
+    echo "markov" > "$MODE_FILE"
+
+    # 重置统计
+    reset_probe_stats
+
+    # 初始化马尔可夫引擎
+    init_markov_engine "$intensity"
+
+    local scenario_start=$(date +%s)
+    local start_ms=$(($(date +%s%N) / 1000000))
+
+    while true; do
+        local now_ms=$(($(date +%s%N) / 1000000))
+        local elapsed_ms=$((now_ms - start_ms))
+        local elapsed=$((elapsed_ms / 1000))
+
+        if [ $elapsed -ge $scenario_duration ]; then
+            break
+        fi
+
+        # 更新探测统计
+        update_probe_stats
+
+        # 更新马尔可夫引擎（可能触发状态转移）
+        update_markov_engine
+
+        # 应用网络配置
+        apply_dynamic_config "$INTERFACE" "$BASE_DELAY"
+
+        # 获取当前状态信息
+        local state_info=$(get_markov_state_info)
+        IFS=':' read -r current_state state_elapsed state_remaining state_desc <<< "$state_info"
+
+        # 计算状态进度
+        local state_progress=$(get_state_progress)
+
+        # 动态模式下显示实际值
+        local display_delay=$((BASE_DELAY + DYN_CURRENT_DELAY))
+        local display_jitter=$DYN_CURRENT_JITTER
+        local display_loss=$DYN_CURRENT_LOSS
+        local display_reorder=$DYN_CURRENT_REORDER
+
+        # 获取统计
+        local stats=$(get_stats_summary)
+        IFS=':' read -r probe_total probe_lost loss_rate avg_rtt_us min_rtt_us max_rtt_us jitter_us <<< "$stats"
+
+        # 计算剩余时间
+        local remaining=$((scenario_duration - elapsed))
+
+        # 渲染马尔可夫专用面板
+        render_markov_dashboard \
+            "$scenario_desc" \
+            "$current_state" \
+            "$state_desc" \
+            "$state_progress" \
+            "$MARKOV_STATE_DURATION_MS" \
+            "$MARKOV_TRANSITION_COUNT" \
+            "$intensity" \
+            "$elapsed" \
+            "$remaining" \
+            "$INTERFACE" \
+            "$BASE_DELAY" \
+            "$display_delay" \
+            "$display_jitter" \
+            "$display_loss" \
+            "$display_reorder" \
+            "$probe_total" \
+            "$probe_lost" \
+            "$loss_rate" \
+            "$avg_rtt_us" \
+            "$min_rtt_us" \
+            "$max_rtt_us" \
+            "$jitter_us" \
+            "$LAST_RTT" \
+            "$LAST_STATUS"
+
+        # 动态间隔
+        sleep $(get_current_interval)
+    done
+
+    # 打印马尔可夫统计报告
+    print_markov_report
 }
 
 # =============================================================================
@@ -275,10 +383,10 @@ main() {
 
     # 验证场景
     case "$SCENARIO" in
-        congestion|oscillation|route_change|burst|wifi|international|datacenter|all) ;;
+        congestion|oscillation|route_change|burst|wifi|international|datacenter|markov|all) ;;
         *)
             echo -e "${RED}未知场景: $SCENARIO${NC}"
-            echo "可用场景: congestion, oscillation, route_change, burst, wifi, international, datacenter, all"
+            echo "可用场景: congestion, oscillation, route_change, burst, wifi, international, datacenter, markov, all"
             exit 1
             ;;
     esac
@@ -321,6 +429,9 @@ main() {
             tc qdisc del dev "$INTERFACE" root 2>/dev/null || true
             sleep 2
         done
+    elif [ "$SCENARIO" = "markov" ]; then
+        # 马尔可夫随机场景
+        run_markov_scenario "$DURATION" "$MARKOV_INTENSITY"
     else
         run_scenario "$SCENARIO" "$DURATION"
     fi

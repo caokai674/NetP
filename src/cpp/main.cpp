@@ -571,7 +571,7 @@ static ProbeManager* g_probe = nullptr;
 
 /* 经验回放样本结构 */
 struct ReplaySample {
-    float features[INPUT_DIM];  /* 5 维特征 */
+    float features[INPUT_DIM];  /* 6 维特征 */
     float target;               /* 训练目标值 */
 };
 
@@ -581,7 +581,7 @@ class ReplayBuffer {
      * 容量配置
      *
      * 主缓冲区 512 个样本，丢包样本槽位 128 个。
-     * 57 参数模型需要约 500+ 样本保证泛化能力。
+     * 65 参数模型需要约 500+ 样本保证泛化能力。
      * 内存代价极小：640 × 24 bytes ≈ 15 KB。
      */
     static constexpr size_t CAPACITY = 512;      /* 主缓冲区容量 */
@@ -883,7 +883,7 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
     }
 
     /*
-     * 步骤1: 准备输入数据（5 维动力学特征）
+     * 步骤1: 准备输入数据（6 维动力学特征）
      *
      * 内核态特征范围：[-32768, 32767]（int16 安全范围）
      * 归一化后范围：[-128, 128]（除以 FEATURE_NORM_DIVISOR=256）
@@ -895,6 +895,7 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
     input[2] = (float)s->features[2] / FEATURE_NORM_DIVISOR;  /* 速度 */
     input[3] = (float)s->features[3] / FEATURE_NORM_DIVISOR;  /* 加速度 */
     input[4] = (float)s->features[4] / FEATURE_NORM_DIVISOR;  /* 管道容量 */
+    input[5] = (float)s->features[5] / FEATURE_NORM_DIVISOR;  /* 基线漂移度 */
 
     /* 步骤1.5: 安全钳位，防止梯度饱和 */
     robust_normalize(input);
@@ -965,12 +966,14 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
             if (total_confidence > 0.1f) {
                 do_train = true;
 
-                /* 创建训练用的特征副本，将 input[4] 置零 */
+                /* 创建训练用的特征副本，将 input[4] 置零
+                 * 阻断身份映射泄漏：探测结果不应直接进入神经网络输入
+                 */
                 float train_input[INPUT_DIM];
-                for (int i = 0; i < INPUT_DIM - 1; i++) {
+                for (int i = 0; i < INPUT_DIM; i++) {
                     train_input[i] = input[i];
                 }
-                train_input[4] = 0.0f;
+                train_input[4] = 0.0f;  /* 探测结果置零，防止泄漏 */
 
                 /* 使用综合置信度调整学习率 */
                 float original_lr = nn_engine->learning_rate;

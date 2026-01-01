@@ -30,7 +30,7 @@ declare -g DYN_TARGET_JITTER=5
 declare -g DYN_TARGET_LOSS=0
 declare -g DYN_TARGET_REORDER=0
 
-# Ornstein-Uhlenbeck 状态
+# Ornstein-Uhlenbeck 状态（第一层：网络状态噪声）
 declare -g OU_DELAY=0
 declare -g OU_JITTER=0
 declare -g OU_LOSS=0
@@ -40,6 +40,31 @@ declare -g RANDOMIZE_FACTOR=20  # ±20%
 declare -g SMOOTH_ALPHA=15      # 渐变速率 (每100ms更新15%)
 declare -g OU_THETA=10          # OU回归速率 (%)
 declare -g OU_SIGMA=5           # OU噪声强度
+
+# =============================================================================
+# 第二层 OU 过程：事件密度控制
+#
+# 科学原理：
+#   真实网络事件不是等间隔发生的。拥塞时事件密集（队列快速变化），
+#   平静时事件稀疏（状态稳定）。用 OU 过程建模可以：
+#   1. 保持自相关性：连续的短间隔 = 突发，连续的长间隔 = 平静
+#   2. 均值回归：不会无限缩短或延长
+#   3. 与网络状态耦合：拥塞时自动加密采样
+# =============================================================================
+
+# 事件间隔 OU 状态（单位：毫秒）
+declare -g OU_INTERVAL=100          # 当前间隔值
+
+# 事件间隔 OU 参数
+declare -g OU_INTERVAL_MU=100       # 均值间隔 (ms)
+declare -g OU_INTERVAL_THETA=8      # 回归速率 (%)，较小以保持自相关
+declare -g OU_INTERVAL_SIGMA=15     # 噪声强度 (ms)
+declare -g OU_INTERVAL_MIN=20       # 最小间隔 (ms)
+declare -g OU_INTERVAL_MAX=500      # 最大间隔 (ms)
+
+# 耦合参数
+declare -g OU_COUPLING_STRENGTH=50  # 耦合强度 (%)
+declare -g OU_COUPLING_ENABLED=1    # 耦合开关
 
 # =============================================================================
 # 随机数工具函数
@@ -109,6 +134,65 @@ update_ou_process() {
 }
 
 # =============================================================================
+# 第二层 OU 过程：更新事件间隔
+#
+# 公式: τ_new = τ_old + θ × (μ - τ) / 100 + noise + coupling
+#
+# 耦合机制：
+#   congestion_level = (loss_level + delay/2)
+#   coupling = -strength × (congestion/100) × (μ - min)
+#
+#   效果：拥塞时 coupling 为负，拉低间隔；平静时 coupling 接近 0
+# =============================================================================
+update_interval_ou_process() {
+    # 计算拥塞水平 [0-100]
+    local congestion_level=0
+    if [ "$OU_COUPLING_ENABLED" = "1" ]; then
+        # 综合考虑丢包和延迟
+        local loss_contrib=$DYN_CURRENT_LOSS
+        local delay_contrib=$((DYN_CURRENT_DELAY / 2))
+        congestion_level=$(( loss_contrib + delay_contrib ))
+        [ $congestion_level -gt 100 ] && congestion_level=100
+        [ $congestion_level -lt 0 ] && congestion_level=0
+    fi
+
+    # 计算耦合项（拥塞时减小间隔）
+    # coupling = -strength × (congestion/100) × (mu - min)
+    local coupling=0
+    if [ $congestion_level -gt 0 ]; then
+        local range=$((OU_INTERVAL_MU - OU_INTERVAL_MIN))
+        # 整数运算：coupling = -(strength/100) × (congestion/100) × range
+        coupling=$(( -OU_COUPLING_STRENGTH * congestion_level * range / 10000 ))
+        # 耦合项限幅：不超过 (mu - min) 的 80%
+        local max_coupling=$(( range * 80 / 100 ))
+        [ $coupling -lt -$max_coupling ] && coupling=-$max_coupling
+    fi
+
+    # 生成噪声 [-sigma, +sigma]
+    local noise=$(( RANDOM % (OU_INTERVAL_SIGMA * 2 + 1) - OU_INTERVAL_SIGMA ))
+
+    # OU 更新：τ_new = τ + θ × (μ - τ) / 100 + noise + coupling
+    local drift=$(( OU_INTERVAL_THETA * (OU_INTERVAL_MU - OU_INTERVAL) / 100 ))
+    OU_INTERVAL=$(( OU_INTERVAL + drift + noise + coupling ))
+
+    # 边界保护
+    [ $OU_INTERVAL -lt $OU_INTERVAL_MIN ] && OU_INTERVAL=$OU_INTERVAL_MIN
+    [ $OU_INTERVAL -gt $OU_INTERVAL_MAX ] && OU_INTERVAL=$OU_INTERVAL_MAX
+}
+
+# =============================================================================
+# 获取当前更新间隔（供主循环使用）
+# 返回：秒数（浮点格式，如 0.050）
+# =============================================================================
+get_current_interval() {
+    # 将毫秒转换为秒（保留3位小数）
+    local ms=$OU_INTERVAL
+    local sec=$((ms / 1000))
+    local frac=$((ms % 1000))
+    printf "%d.%03d" $sec $frac
+}
+
+# =============================================================================
 # 指数平滑渐变
 #
 # 公式: current = current + alpha * (target - current)
@@ -169,10 +253,10 @@ set_target_values() {
 
 # =============================================================================
 # 更新当前值（每 tick 调用）
-# 组合：平滑渐变 + OU 噪声
+# 组合：平滑渐变 + OU 噪声 + 事件间隔更新
 # =============================================================================
 update_current_values() {
-    # 1. 更新 OU 噪声
+    # 1. 更新第一层 OU 噪声（网络状态）
     update_ou_process
 
     # 2. 平滑渐变到目标
@@ -191,6 +275,9 @@ update_current_values() {
     [ $DYN_CURRENT_JITTER -lt 1 ] && DYN_CURRENT_JITTER=1
     [ $DYN_CURRENT_LOSS -lt 0 ] && DYN_CURRENT_LOSS=0
     [ $DYN_CURRENT_REORDER -lt 0 ] && DYN_CURRENT_REORDER=0
+
+    # 5. 更新第二层 OU（事件间隔）
+    update_interval_ou_process
 }
 
 # =============================================================================
@@ -205,19 +292,25 @@ get_current_reorder() { echo $DYN_CURRENT_REORDER; }
 # 初始化动态系统
 # =============================================================================
 init_dynamics() {
+    # 网络状态变量
     DYN_CURRENT_DELAY=0
     DYN_CURRENT_JITTER=5
     DYN_CURRENT_LOSS=0
     DYN_CURRENT_REORDER=0
 
+    # 目标值
     DYN_TARGET_DELAY=0
     DYN_TARGET_JITTER=5
     DYN_TARGET_LOSS=0
     DYN_TARGET_REORDER=0
 
+    # 第一层 OU 状态
     OU_DELAY=0
     OU_JITTER=0
     OU_LOSS=0
+
+    # 第二层 OU 状态（事件间隔）
+    OU_INTERVAL=$OU_INTERVAL_MU
 }
 
 # =============================================================================
@@ -242,25 +335,29 @@ apply_dynamic_config() {
     # 延迟和抖动
     cmd+=" delay ${total_delay}ms ${jitter}ms distribution normal"
 
-    # 丢包（简化版，直接用百分比）
+    # 丢包映射（与 GE 模型稳态丢包率对齐）
+    # GE 稳态公式：loss_rate = p / (p + r)
+    #   LIGHT   (1:95)  -> 1.04%    对应 level 0-20
+    #   MEDIUM  (3:50)  -> 5.66%    对应 level 20-50
+    #   HEAVY   (8:15)  -> 34.78%   对应 level 50-80
+    #   EXTREME (15:8)  -> 65.22%   对应 level 80-100
     if [ "$loss_level" -gt 0 ]; then
-        # 将 loss_level (0-100) 映射到合理的丢包率
-        # 修复：使用先乘后除避免整数除法精度丢失
-        # level 0-20 -> 0-3%, level 20-50 -> 3-8%, level 50-80 -> 8-15%, level 80-100 -> 15-25%
         local actual_loss=0
         if [ "$loss_level" -le 20 ]; then
-            # 0-20 -> 0-3%: 先乘 3 再除 20
-            actual_loss=$(( loss_level * 3 / 20 ))
+            # 0-20 -> 0-1%（对齐 LIGHT 的 1%）
+            actual_loss=$(( loss_level / 20 ))
         elif [ "$loss_level" -le 50 ]; then
-            # 20-50 -> 3-8%: 范围 30，增量 5%
-            # 修复：(loss_level - 20) * 50 / 300 = (loss_level - 20) / 6
-            actual_loss=$(( 3 + (loss_level - 20) * 50 / 300 ))
+            # 20-50 -> 1-6%（对齐 MEDIUM 的 5.7%）
+            # 范围 30，增量 5%
+            actual_loss=$(( 1 + (loss_level - 20) * 5 / 30 ))
         elif [ "$loss_level" -le 80 ]; then
-            # 50-80 -> 8-15%: 范围 30，增量 7%
-            actual_loss=$(( 8 + (loss_level - 50) * 70 / 300 ))
+            # 50-80 -> 6-35%（对齐 HEAVY 的 35%）
+            # 范围 30，增量 29%
+            actual_loss=$(( 6 + (loss_level - 50) * 29 / 30 ))
         else
-            # 80-100 -> 15-25%: 范围 20，增量 10%
-            actual_loss=$(( 15 + (loss_level - 80) * 100 / 200 ))
+            # 80-100 -> 35-65%（对齐 EXTREME 的 65%）
+            # 范围 20，增量 30%
+            actual_loss=$(( 35 + (loss_level - 80) * 30 / 20 ))
         fi
         [ $actual_loss -gt 0 ] && cmd+=" loss ${actual_loss}%"
     fi
