@@ -96,7 +96,7 @@ struct {
  * Map 2: 神经网络权重表
  *
  * 存储量化后的神经网络参数，包括：
- *   - w1[6][8]: 输入层到隐藏层的权重矩阵
+ *   - w1[7][8]: 输入层到隐藏层的权重矩阵
  *   - b1[8]:    隐藏层偏置向量
  *   - w2[8][1]: 隐藏层到输出层的权重矩阵
  *   - b2[1]:    输出层偏置
@@ -548,7 +548,7 @@ static __always_inline void trigger_ecn_with_timestamp(void) {
  *
  * 本节实现了一个 3 层全连接神经网络（MLP）的前向推理：
  *
- *   输入层（6 维）→ 隐藏层（8 维，ReLU 激活）→ 输出层（1 维，Sigmoid 激活）
+ *   输入层（7 维）→ 隐藏层（8 维，ReLU 激活）→ 输出层（1 维，Sigmoid 激活）
  *
  * 技术挑战与解决方案：
  *
@@ -571,7 +571,7 @@ static __always_inline void trigger_ecn_with_timestamp(void) {
  * 用于在 bpf_loop 回调函数之间传递状态
  */
 struct nn_loop_ctx {
-    int input[INPUT_DIM];       /* 6 维输入特征 */
+    int input[INPUT_DIM];       /* 7 维输入特征 */
     struct model_weights *w;    /* 模型权重指针 */
     int hidden[HIDDEN_DIM];     /* 隐藏层输出（8 维）*/
     s64 linear_out;             /* 输出层线性值（使用 s64 防止累加溢出）*/
@@ -586,7 +586,7 @@ struct nn_loop_ctx {
  *
  * 计算公式：hidden[h] = ReLU(Σ(input[i] × w1[i][h]) + b1[h])
  *
- * 由于 INPUT_DIM=6 较小，内部循环采用手动展开而非嵌套 bpf_loop，
+ * 由于 INPUT_DIM=7 较小，内部循环采用手动展开而非嵌套 bpf_loop，
  * 这样可以减少函数调用开销。
  */
 static long hidden_layer_cb(u32 h, void *ctx) {
@@ -597,13 +597,14 @@ static long hidden_layer_cb(u32 h, void *ctx) {
     /* 使用 s64 累加器防止溢出 */
     s64 sum = (s64)nn->w->b1[h];
 
-    /* 手动展开 6 维输入的内积计算 */
-    sum += ((s64)nn->input[0] * nn->w->w1[0][h]) >> 8;
-    sum += ((s64)nn->input[1] * nn->w->w1[1][h]) >> 8;
-    sum += ((s64)nn->input[2] * nn->w->w1[2][h]) >> 8;
-    sum += ((s64)nn->input[3] * nn->w->w1[3][h]) >> 8;
-    sum += ((s64)nn->input[4] * nn->w->w1[4][h]) >> 8;
-    sum += ((s64)nn->input[5] * nn->w->w1[5][h]) >> 8;  /* 基线漂移度 */
+    /* 手动展开 7 维输入的内积计算 */
+    sum += ((s64)nn->input[0] * nn->w->w1[0][h]) >> 8;  /* 相对位置 */
+    sum += ((s64)nn->input[1] * nn->w->w1[1][h]) >> 8;  /* 速度 */
+    sum += ((s64)nn->input[2] * nn->w->w1[2][h]) >> 8;  /* 加速度 */
+    sum += ((s64)nn->input[3] * nn->w->w1[3][h]) >> 8;  /* 管道容量 */
+    sum += ((s64)nn->input[4] * nn->w->w1[4][h]) >> 8;  /* 基线漂移 */
+    sum += ((s64)nn->input[5] * nn->w->w1[5][h]) >> 8;  /* 排队深度 */
+    sum += ((s64)nn->input[6] * nn->w->w1[6][h]) >> 8;  /* 震荡指数 */
 
     /* ReLU 激活：负值置零，正值钳位防止极端情况 */
     if (sum < 0) sum = 0;
@@ -635,7 +636,7 @@ static long output_layer_cb(u32 h, void *ctx) {
 
 /*
  * run_neural_inference - 执行神经网络前向推理
- * @input: 6 维输入特征数组
+ * @input: 7 维输入特征数组
  * @w: 模型权重指针
  *
  * 返回值：0-100 的风险概率（经过 Sigmoid 激活）
@@ -650,13 +651,14 @@ int run_neural_inference(int *input, struct model_weights *w) {
         .linear_out = w->b2[0]  /* 初始化为输出层偏置 */
     };
 
-    /* 复制输入特征 */
-    ctx.input[0] = input[0];
-    ctx.input[1] = input[1];
-    ctx.input[2] = input[2];
-    ctx.input[3] = input[3];
-    ctx.input[4] = input[4];
-    ctx.input[5] = input[5];  /* 基线漂移度 */
+    /* 复制输入特征（7维）*/
+    ctx.input[0] = input[0];  /* 相对位置 */
+    ctx.input[1] = input[1];  /* 速度 */
+    ctx.input[2] = input[2];  /* 加速度 */
+    ctx.input[3] = input[3];  /* 管道容量 */
+    ctx.input[4] = input[4];  /* 基线漂移 */
+    ctx.input[5] = input[5];  /* 排队深度 */
+    ctx.input[6] = input[6];  /* 震荡指数 */
 
     /* 初始化隐藏层输出为零 */
     __builtin_memset(ctx.hidden, 0, sizeof(ctx.hidden));
@@ -931,10 +933,6 @@ int net_predictor(struct __sk_buff *skb) {
         ctx->slow_ema = init_val;
         ctx->ultra_slow_ema = init_val;  /* 超慢线与其他 EMA 同步初始化 */
         ctx->last_velocity = 0;
-
-        ctx->ema_feature1 = raw_f1;
-        ctx->ema_feature2 = raw_f2;
-        ctx->ema_jitter = 0;
         ctx->init_done = 1;
 
         return TC_ACT_OK;
@@ -1012,38 +1010,31 @@ int net_predictor(struct __sk_buff *skb) {
     int accel = velocity - ctx->last_velocity;
     ctx->last_velocity = velocity;
 
-    /* 兼容性：保持原有 EMA 更新逻辑 */
-    u32 new_ema_f1 = (u32)(((u64)raw_f1 * EMA_ALPHA +
-                           (u64)ctx->ema_feature1 * EMA_INV_ALPHA) >> 8);
-    u32 new_ema_f2 = (u32)(((u64)raw_f2 * EMA_ALPHA +
-                           (u64)ctx->ema_feature2 * EMA_INV_ALPHA) >> 8);
-
-    int diff = raw_f1 - (int)ctx->ema_feature1;
-    u32 abs_diff = diff > 0 ? (u32)diff : (u32)(-diff);
-    u32 new_ema_jitter = (u32)(((u64)abs_diff * EMA_ALPHA +
-                               (u64)ctx->ema_jitter * EMA_INV_ALPHA) >> 8);
-
-    ctx->ema_feature1 = new_ema_f1;
-    ctx->ema_feature2 = new_ema_f2;
-    ctx->ema_jitter = new_ema_jitter;
-
     /*
      * 步骤 7：机械门控（快速路径判定）
      *
      * 机械门控是本系统的核心创新之一，借鉴了 CPU 分支预测的"快速路径"思想。
      * 在网络平稳期（占 99% 的时间），运行神经网络推理是算力浪费。
      *
-     * 门控条件（同时满足以下三个条件时判定为安全）：
+     * TCP 门控条件（同时满足以下三个条件时判定为安全）：
      *   1. 无历史丢包：TCP 协议栈未确认任何重传
      *   2. 微小抖动：|突变强度| < 200μs
      *   3. 稳态趋势：|速度| < 5%
+     *
+     * UDP 门控条件（需要同时满足六个条件）：
+     *   1. 全局拥塞低：探测结果 < 15
+     *   2. 探测置信度高：>= 60%
+     *   3. 探测时效性强：1 秒内更新
+     *   4. 微小抖动（同 TCP）
+     *   5. 稳态趋势（同 TCP）
+     *   6. 历史风险低：smooth_risk < 死区阈值
      *
      * 满足条件时跳过 AI 推理，直接使用缓存的预测结果，CPU 开销几乎为零。
      */
     int use_fast_path = 0;
     int is_fast_path_flag = 0;
 
-    int no_loss = (ground_truth == 0);
+    /* 通用条件计算（TCP/UDP 共用）*/
     int abs_deviation = deviation > 0 ? deviation : -deviation;
     int small_deviation = (abs_deviation < (SAFE_DEVIATION_THRESHOLD_US << 8));
 
@@ -1053,27 +1044,67 @@ int net_predictor(struct __sk_buff *skb) {
         stable_trend = ((u64)abs_velocity * 100 < (u64)ctx->slow_ema * SAFE_VELOCITY_THRESHOLD_PCT);
     }
 
-    if (is_tcp && no_loss && small_deviation && stable_trend) {
-        use_fast_path = 1;
-        is_fast_path_flag = 1;
-        update_stat(STAT_GATING_FAST_PATH);
+    if (is_tcp) {
+        /* TCP 门控：基于真实丢包检测 */
+        int no_loss = (ground_truth == 0);
+        if (no_loss && small_deviation && stable_trend) {
+            use_fast_path = 1;
+            is_fast_path_flag = 1;
+            update_stat(STAT_GATING_FAST_PATH);
+        } else {
+            update_stat(STAT_GATING_SLOW_PATH);
+        }
     } else {
-        update_stat(STAT_GATING_SLOW_PATH);
+        /* UDP 门控：借助侧信道探测的全局拥塞信息
+         *
+         * UDP 协议没有 ACK 反馈，无法直接检测丢包。我们通过读取 probe_map
+         * 中的探测结果来间接判断网络状态。采用更保守的策略，需要同时满足
+         * 6 个条件才能走快速路径。
+         */
+        u32 probe_key = 0;
+        struct probe_ctx *pctx = bpf_map_lookup_elem(&probe_map, &probe_key);
+
+        if (pctx) {
+            /* 条件 1：全局拥塞低 */
+            int low_congestion = (pctx->congestion_level < UDP_PROBE_LOW_THRESHOLD);
+
+            /* 条件 2：探测置信度高 */
+            int high_confidence = (pctx->confidence_pct >= UDP_CONFIDENCE_THRESHOLD);
+
+            /* 条件 3：探测时效性强（1 秒内更新）*/
+            int probe_fresh = (now - pctx->last_update < UDP_PROBE_FRESHNESS_NS);
+
+            /* 条件 6：历史风险低（使用 EWMA 平滑后的风险值）*/
+            int low_history_risk = (ctx->smooth_risk < CTRL_DEAD_ZONE);
+
+            /* 六重条件同时满足才走快速路径 */
+            if (low_congestion && high_confidence && probe_fresh &&
+                small_deviation && stable_trend && low_history_risk) {
+                use_fast_path = 1;
+                is_fast_path_flag = 1;
+                update_stat(STAT_UDP_GATING_FAST_PATH);
+            } else {
+                update_stat(STAT_UDP_GATING_SLOW_PATH);
+            }
+        } else {
+            /* probe_map 未初始化，保守处理走慢速路径 */
+            update_stat(STAT_UDP_GATING_SLOW_PATH);
+        }
     }
 
     /*
-     * 步骤 8：神经网络输入装载（六维动力学输入）
+     * 步骤 8：七维动力学输入构建
      *
-     * 将提取的特征转换为神经网络的输入格式。所有特征都相对于慢线 EMA
-     * （物理基准）进行归一化，实现协议无关性。
+     * 将三线 EMA 系统的输出和其他特征转换为神经网络的标准化输入。
+     * 所有特征都经过归一化处理，使用相同的缩放因子，确保梯度均衡。
      *
-     * 六维输入：
      *   Input[0]: 相对位置   - 当前水位相对于物理基准
-     *   Input[1]: 突变强度   - 高频噪声或突发干扰
-     *   Input[2]: 速度       - 拥塞恶化或缓解趋势
-     *   Input[3]: 加速度     - 预测拐点的关键
-     *   Input[4]: 管道容量   - TCP 使用 Pacing Rate，UDP 置零
-     *   Input[5]: 基线漂移度 - 慢线相对于超慢线的偏离程度
+     *   Input[1]: 速度       - 拥塞恶化或缓解趋势
+     *   Input[2]: 加速度     - 预测拐点的关键
+     *   Input[3]: 管道容量   - TCP 使用 Pacing Rate，UDP 置零
+     *   Input[4]: 基线漂移度 - 慢线相对于超慢线的偏离程度
+     *   Input[5]: 排队深度   - 真实的排队等待时间
+     *   Input[6]: 震荡指数   - 周期性震荡检测
      */
     int input[INPUT_DIM];
 
@@ -1087,29 +1118,22 @@ int net_predictor(struct __sk_buff *skb) {
         input[0] = (int)((raw_f1_fixed << UNIFIED_SCALE_BITS) / (u32)base);
     }
 
-    /* Input[1]: 突变强度 */
-    {
-        int sign = (deviation >= 0) ? 1 : -1;
-        u32 abs_val = (deviation >= 0) ? (u32)deviation : (u32)(-deviation);
-        input[1] = sign * (int)(((u64)abs_val << UNIFIED_SCALE_BITS) / (u32)base);
-    }
-
-    /* Input[2]: 速度 */
+    /* Input[1]: 速度 */
     {
         int sign = (velocity >= 0) ? 1 : -1;
         u32 abs_val = (velocity >= 0) ? (u32)velocity : (u32)(-velocity);
-        input[2] = sign * (int)(((u64)abs_val << UNIFIED_SCALE_BITS) / (u32)base);
+        input[1] = sign * (int)(((u64)abs_val << UNIFIED_SCALE_BITS) / (u32)base);
     }
 
-    /* Input[3]: 加速度 */
+    /* Input[2]: 加速度 */
     {
         int sign = (accel >= 0) ? 1 : -1;
         u32 abs_val = (accel >= 0) ? (u32)accel : (u32)(-accel);
-        input[3] = sign * (int)(((u64)abs_val << UNIFIED_SCALE_BITS) / (u32)base);
+        input[2] = sign * (int)(((u64)abs_val << UNIFIED_SCALE_BITS) / (u32)base);
     }
 
     /*
-     * Input[4]: 管道容量
+     * Input[3]: 管道容量
      *
      * TCP 使用对数缩放的 Pacing Rate，解决带宽跨越多个数量级的问题。
      * UDP 置零，神经网络会学习忽略此特征。
@@ -1125,14 +1149,14 @@ int net_predictor(struct __sk_buff *skb) {
             if (temp >= (1U << 2))  { log_val += 2;  temp >>= 2;  }
             if (temp >= (1U << 1))  { log_val += 1; }
         }
-        input[4] = log_val * 10;
-        if (input[4] > 256) input[4] = 256;
+        input[3] = log_val * 10;
+        if (input[3] > 256) input[3] = 256;
     } else {
         /* UDP：保持与训练端一致，置零 */
-        input[4] = 0;
+        input[3] = 0;
     }
 
-    /* Input[5]: 基线漂移度
+    /* Input[4]: 基线漂移度
      *
      * 计算慢线相对于超慢线的偏离程度，用于检测分钟级的基线漂移。
      * 正值表示当前基线高于长期基准（可能是路由变化、跨国链路拥塞）。
@@ -1147,7 +1171,98 @@ int net_predictor(struct __sk_buff *skb) {
         s64 drift = (s64)ctx->slow_ema - (s64)ctx->ultra_slow_ema;
         int sign = (drift >= 0) ? 1 : -1;
         u32 abs_drift = (drift >= 0) ? (u32)drift : (u32)(-drift);
-        input[5] = sign * (int)(((u64)abs_drift << UNIFIED_SCALE_BITS) / (u32)ultra_base);
+        input[4] = sign * (int)(((u64)abs_drift << UNIFIED_SCALE_BITS) / (u32)ultra_base);
+    }
+
+    /* Input[5]: 排队深度
+     *
+     * 计算真实的排队等待时间，这是拥塞的直接物理量。
+     *
+     * 原理：总延迟 = 传播延迟 + 排队延迟
+     *       rtt_min ≈ 传播延迟（物理最小值）
+     *       srtt - rtt_min ≈ 排队延迟
+     *
+     * TCP模式：使用内核维护的rtt_min（需重新获取btsk指针）
+     * UDP模式：使用探测基线baseline_rtt_us作为rtt_min替代
+     *
+     * 注意：slow_ema 是定点数（×256），baseline_rtt_us 是原始微秒值，
+     *       计算时需要先将 slow_ema 右移8位转换为原始微秒值。
+     */
+    {
+        if (is_tcp) {
+            /* 重新获取 TCP sock 指针（原 btsk 已离开作用域）*/
+            struct bpf_tcp_sock *btsk_q = NULL;
+            struct sock *sk_q = (struct sock *)skb->sk;
+            if (sk_q) {
+                btsk_q = bpf_tcp_sock((struct bpf_sock *)sk_q);
+            }
+
+            if (btsk_q) {
+                u32 rtt_min = btsk_q->rtt_min;
+                u32 srtt = btsk_q->srtt_us;
+                if (rtt_min > 0 && srtt >= rtt_min) {
+                    input[5] = (int)(((u64)(srtt - rtt_min) << UNIFIED_SCALE_BITS) / rtt_min);
+                } else {
+                    input[5] = 0;
+                }
+            } else {
+                input[5] = 0;
+            }
+        } else {
+            /* UDP: 使用探测基线 */
+            u32 probe_key = 0;
+            struct probe_ctx *probe = bpf_map_lookup_elem(&probe_map, &probe_key);
+            if (probe && probe->baseline_rtt_us > 0) {
+                /* 单位转换：slow_ema 是定点数（×256），需右移8位转为原始微秒 */
+                int slow_us = (int)(ctx->slow_ema >> 8);
+                int queue = slow_us - (int)probe->baseline_rtt_us;
+                if (queue > 0) {
+                    input[5] = (int)(((u64)queue << UNIFIED_SCALE_BITS) / probe->baseline_rtt_us);
+                } else {
+                    input[5] = 0;
+                }
+            } else {
+                input[5] = 0;
+            }
+        }
+    }
+
+    /* Input[6]: 震荡指数
+     *
+     * 利用EMA的相位滞后特性检测周期性震荡。
+     *
+     * 原理：对于周期信号，不同时间常数的EMA有不同的相位滞后。
+     *       (fast-mid) 和 (mid-slow) 在周期震荡时会出现异号情况。
+     *
+     * 物理意义：
+     *   正值 → 周期震荡（可预测）
+     *   负值 → 单调趋势（上升或下降）
+     *   约零 → 稳态
+     *
+     * 公式：oscillation = -(fast-mid) × (mid-slow) / slow²
+     *
+     * 注意：eBPF 不支持有符号除法（sdiv），需要转换为无符号除法。
+     *       先计算符号，再用无符号数进行运算，最后还原符号。
+     */
+    {
+        s64 f_m = (s64)ctx->fast_ema - (s64)ctx->mid_ema;
+        s64 m_s = (s64)ctx->mid_ema - (s64)ctx->slow_ema;
+        s64 product = f_m * m_s;
+        s64 base_sq = (s64)ctx->slow_ema * (s64)ctx->slow_ema;
+        s64 divisor = base_sq >> 8;  /* 缩小分母 */
+
+        /* 数值稳定性保护：低延迟网络中 slow_ema 可能很小 */
+        if (divisor < 256) divisor = 256;  /* 最小分母，防止结果爆炸 */
+
+        /* eBPF 不支持有符号除法，需要转换为无符号运算
+         * 负号使震荡时为正值，<<10 放大结果以匹配其他维度范围
+         */
+        s64 neg_product = -product;
+        int osc_sign = (neg_product >= 0) ? 1 : -1;
+        u64 abs_product = (neg_product >= 0) ? (u64)neg_product : (u64)(-neg_product);
+        u64 scaled = abs_product << 10;
+        u64 abs_result = scaled / (u64)divisor;
+        input[6] = osc_sign * (int)abs_result;
     }
 
     /* 特征钳位：防止极端值导致溢出 */
@@ -1417,8 +1532,8 @@ char LICENSE[] SEC("license") = "GPL";
  *           无丢包 + 微小抖动 + 稳态趋势 → 快速路径
  *           否则 → AI 慢速路径
  *
- *   步骤 8: 六维动力学输入
- *           相对位置、突变强度、速度、加速度、管道容量、基线漂移度
+ *   步骤 8: 七维动力学输入
+ *           相对位置、速度、加速度、管道容量、基线漂移度、排队深度、震荡指数
  *
  *   步骤 9: 神经网络推理
  *           定点数量化 MLP，纳秒级推理

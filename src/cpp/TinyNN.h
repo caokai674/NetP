@@ -71,7 +71,7 @@ public:
      * 用户态使用 float32 进行精确训练，避免量化误差累积。
      * ---------------------------------------------------------------------- */
 
-    float w1[INPUT_DIM][HIDDEN_DIM];   /* 第一层权重矩阵 [6×8] */
+    float w1[INPUT_DIM][HIDDEN_DIM];   /* 第一层权重矩阵 [7×8] */
     float b1[HIDDEN_DIM];              /* 第一层偏置向量 [8] */
     float w2[HIDDEN_DIM][OUTPUT_DIM];  /* 第二层权重矩阵 [8×1] */
     float b2[OUTPUT_DIM];              /* 第二层偏置向量 [1] */
@@ -109,7 +109,7 @@ public:
           output(0.0f)
     {
         /* 计算 Xavier 缩放因子 */
-        float scale1 = std::sqrt(2.0f / INPUT_DIM);   /* 第一层：sqrt(2/6) ≈ 0.577 */
+        float scale1 = std::sqrt(2.0f / INPUT_DIM);   /* 第一层：sqrt(2/7) ≈ 0.535 */
         float scale2 = std::sqrt(2.0f / HIDDEN_DIM);  /* 第二层：sqrt(2/8) ≈ 0.5 */
 
         /* 初始化第一层权重：从 [-scale1, scale1) 均匀分布采样 */

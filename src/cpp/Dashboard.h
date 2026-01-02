@@ -102,6 +102,10 @@ public:
     std::atomic<uint64_t> clone_blocked{0};        /* 克隆操作被三层防线拦截的次数 */
     std::atomic<uint64_t> fuse_triggers{0};        /* 熔断机制触发次数 */
 
+    /* UDP 门控统计（用于分开显示 TCP/UDP 的门控效率）*/
+    std::atomic<uint64_t> gating_fast_udp{0};      /* UDP 走机械快速路径的次数 */
+    std::atomic<uint64_t> gating_slow_udp{0};      /* UDP 走 AI 慢速路径的次数 */
+
     /* ----------------------------------------------------------------------
      * 系统状态标志
      * ----------------------------------------------------------------------
@@ -296,6 +300,7 @@ private:
         uint64_t real_loss = 0, clones_sent = 0, clones_blocked = 0;
         uint64_t fast_skip = 0, small_skip = 0, full_path = 0;
         uint64_t gating_fast = 0, gating_slow = 0;
+        uint64_t gating_fast_udp = 0, gating_slow_udp = 0;
 
         /*
          * 统计项索引与 core.bpf.c 中的 STAT_* 宏定义对应：
@@ -329,6 +334,8 @@ private:
             read_stat(11, full_path);
             read_stat(20, gating_fast);
             read_stat(21, gating_slow);
+            read_stat(22, gating_fast_udp);
+            read_stat(23, gating_slow_udp);
         }
 
         /*
@@ -351,14 +358,12 @@ private:
          * 优化效率计算
          *
          * fast_ratio：快速路径比例，反映有多少包跳过了完整处理流程
-         * gating_ratio：门控效率，反映机械门控跳过 AI 推理的比例
+         * tcp_gating_ratio / udp_gating_ratio：门控效率，分别反映 TCP/UDP 的快速路径比例
          *
-         * 这两个指标越高，说明系统的 CPU 开销越低。
+         * 这些指标越高，说明系统的 CPU 开销越低。
          */
         uint64_t total_path = fast_skip + small_skip + full_path;
         double fast_ratio = total_path > 0 ? (fast_skip + small_skip) * 100.0 / total_path : 0;
-        uint64_t gating_total = gating_fast + gating_slow;
-        double gating_ratio = gating_total > 0 ? gating_fast * 100.0 / gating_total : 0;
 
         /* 格式化运行时间为 HH:MM:SS 格式 */
         int hours = uptime / 3600;
@@ -410,10 +415,16 @@ private:
 
         std::cout << "├─────────────────────────────────────────────────────┤\n";
 
-        /* 优化效率区域 */
+        /* 优化效率区域（分开显示 TCP/UDP 门控效率）*/
+        double tcp_gating_ratio = (gating_fast + gating_slow) > 0 ?
+            gating_fast * 100.0 / (gating_fast + gating_slow) : 0;
+        double udp_gating_ratio = (gating_fast_udp + gating_slow_udp) > 0 ?
+            gating_fast_udp * 100.0 / (gating_fast_udp + gating_slow_udp) : 0;
+
         std::cout << "│ \033[34mOptim\033[0m     Fast-Path: " << std::setw(5) << std::fixed << std::setprecision(1)
-                  << fast_ratio << "%";
-        std::cout << "    Gating: " << std::setw(5) << gating_ratio << "%       │\n";
+                  << fast_ratio << "%                       │\n";
+        std::cout << "│           Gating TCP: " << std::setw(5) << tcp_gating_ratio << "%"
+                  << "  UDP: " << std::setw(5) << udp_gating_ratio << "%       │\n";
 
         /* 动作统计区域 */
         std::cout << "│ \033[33mAction\033[0m    QoS: " << std::setw(6) << qos_applied
