@@ -77,6 +77,14 @@ setup_queue_htb() {
 
     parse_queue_config "$config"
 
+    # 应用 lo 接口基础限速
+    local effective_rate
+    effective_rate=$(get_effective_rate "$iface" "$Q_RATE")
+    
+    if [ "$effective_rate" != "$Q_RATE" ]; then
+        echo "  [lo 限速] 原始速率 ${Q_RATE}kbit/s → 有效速率 ${effective_rate}kbit/s"
+    fi
+
     # 清理旧配置
     tc qdisc del dev "$iface" root 2>/dev/null || true
 
@@ -90,8 +98,8 @@ setup_queue_htb() {
     # ceil: 最大带宽（允许借用）
     # burst: 令牌桶大小（允许突发量）
     tc class add dev "$iface" parent 1: classid 1:10 htb \
-        rate "${Q_RATE}kbit" \
-        ceil "${Q_RATE}kbit" \
+        rate "${effective_rate}kbit" \
+        ceil "${effective_rate}kbit" \
         burst "${Q_BURST}kb"
 
     # 第三层：叶子队列规则 - fq_codel
@@ -119,7 +127,7 @@ setup_queue_htb() {
         echo "提示: 传播延迟 ${prop_delay}ms 需要 IFB 支持，暂未启用" >&2
     fi
 
-    echo "$Q_NAME:$Q_RATE:$Q_BURST:$Q_LIMIT:$Q_TARGET" > "$CURRENT_CONFIG"
+    echo "$Q_NAME:$effective_rate:$Q_BURST:$Q_LIMIT:$Q_TARGET" > "$CURRENT_CONFIG"
 }
 
 # =============================================================================
@@ -139,6 +147,10 @@ setup_queue_tbf() {
     local burst_kb="$3"
     local latency_ms="$4"
 
+    # 应用 lo 接口基础限速
+    local effective_rate
+    effective_rate=$(get_effective_rate "$iface" "$rate_kbit")
+
     tc qdisc del dev "$iface" root 2>/dev/null || true
 
     # TBF 核心参数：
@@ -147,7 +159,7 @@ setup_queue_tbf() {
     #   latency: 最大排队时间 = 队列深度 / 服务率
     #            超过此延迟的包被丢弃
     tc qdisc add dev "$iface" root tbf \
-        rate "${rate_kbit}kbit" \
+        rate "${effective_rate}kbit" \
         burst "${burst_kb}kb" \
         latency "${latency_ms}ms"
 }
@@ -175,6 +187,10 @@ setup_queue_hybrid() {
     local netem_jitter="$5"
     local netem_loss="$6"
 
+    # 应用 lo 接口基础限速
+    local effective_rate
+    effective_rate=$(get_effective_rate "$iface" "$rate_kbit")
+
     tc qdisc del dev "$iface" root 2>/dev/null || true
 
     # 根队列：HTB
@@ -182,8 +198,8 @@ setup_queue_hybrid() {
 
     # 流量类：带宽限制
     tc class add dev "$iface" parent 1: classid 1:10 htb \
-        rate "${rate_kbit}kbit" \
-        ceil "${rate_kbit}kbit" \
+        rate "${effective_rate}kbit" \
+        ceil "${effective_rate}kbit" \
         burst 8kb
 
     # 子队列：pfifo（简单 FIFO 队列）
@@ -199,7 +215,7 @@ setup_queue_hybrid() {
         tc qdisc del dev "$iface" root 2>/dev/null || true
 
         local cmd="tc qdisc add dev $iface root netem"
-        cmd+=" rate ${rate_kbit}kbit"
+        cmd+=" rate ${effective_rate}kbit"
         cmd+=" limit $queue_limit"
         [ "$netem_delay" -gt 0 ] && cmd+=" delay ${netem_delay}ms ${netem_jitter}ms"
         [ "$netem_loss" -gt 0 ] && cmd+=" loss ${netem_loss}%"
@@ -222,10 +238,14 @@ adjust_bandwidth() {
     local iface="$1"
     local new_rate="$2"
 
+    # 应用 lo 接口基础限速
+    local effective_rate
+    effective_rate=$(get_effective_rate "$iface" "$new_rate")
+
     # 直接修改 class 的 rate（无需重建整个 qdisc）
     tc class change dev "$iface" parent 1: classid 1:10 htb \
-        rate "${new_rate}kbit" \
-        ceil "${new_rate}kbit" 2>/dev/null || true
+        rate "${effective_rate}kbit" \
+        ceil "${effective_rate}kbit" 2>/dev/null || true
 }
 
 # =============================================================================

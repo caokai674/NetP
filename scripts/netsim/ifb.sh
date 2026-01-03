@@ -52,6 +52,14 @@ setup_ifb_ingress() {
     local queue_limit="${4:-30}"
     local target_ms="${5:-15}"
 
+    # 应用 lo 接口基础限速
+    local effective_rate
+    effective_rate=$(get_effective_rate "$iface" "$rate_kbit")
+    
+    if [ "$effective_rate" != "$rate_kbit" ]; then
+        echo "  [lo 限速] 原始速率 ${rate_kbit}kbit/s → 有效速率 ${effective_rate}kbit/s"
+    fi
+
     echo "正在配置下行流量限速 (IFB)..."
 
     # 1. 检查 IFB 模块
@@ -113,8 +121,8 @@ setup_ifb_ingress() {
     tc qdisc add dev "$IFB_DEV" root handle 1: htb default 10
 
     tc class add dev "$IFB_DEV" parent 1: classid 1:10 htb \
-        rate "${rate_kbit}kbit" \
-        ceil "${rate_kbit}kbit" \
+        rate "${effective_rate}kbit" \
+        ceil "${effective_rate}kbit" \
         burst "${burst_kb}kb"
 
     tc qdisc add dev "$IFB_DEV" parent 1:10 handle 10: fq_codel \
@@ -124,7 +132,7 @@ setup_ifb_ingress() {
         flows 1024
 
     echo "  IFB 设备: $IFB_DEV"
-    echo "  下行带宽: ${rate_kbit} kbit/s"
+    echo "  下行带宽: ${effective_rate} kbit/s"
     echo "  令牌桶突发: ${burst_kb} KB"
     echo "  队列深度: ${queue_limit} 包"
     echo "  目标延迟: ${target_ms} ms"
@@ -136,14 +144,20 @@ setup_ifb_ingress() {
 # 动态调整下行带宽
 #
 # 参数：
-#   $1 - 新速率 (kbit/s)
+#   $1 - 网络接口（用于 lo 限速检查）
+#   $2 - 新速率 (kbit/s)
 # =============================================================================
 adjust_ifb_bandwidth() {
-    local new_rate="$1"
+    local iface="$1"
+    local new_rate="$2"
+
+    # 应用 lo 接口基础限速
+    local effective_rate
+    effective_rate=$(get_effective_rate "$iface" "$new_rate")
 
     tc class change dev "$IFB_DEV" parent 1: classid 1:10 htb \
-        rate "${new_rate}kbit" \
-        ceil "${new_rate}kbit" 2>/dev/null || true
+        rate "${effective_rate}kbit" \
+        ceil "${effective_rate}kbit" 2>/dev/null || true
 }
 
 # =============================================================================

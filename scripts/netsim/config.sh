@@ -28,6 +28,30 @@ export DEFAULT_INTERFACE="lo"
 export DEFAULT_DURATION=120
 export DEFAULT_MODE="congestion"
 
+# lo 接口基础限速（50Mbps = 50000 kbit/s）
+# 回环接口带宽无限，需要人为限制才能产生真实的队列拥塞
+export LO_BASE_RATE_KBIT=50000
+
+# 获取接口的有效限速（考虑 lo 基础限速）
+# 参数：$1 - 接口名, $2 - 目标速率 (kbit/s)
+# 返回：有效速率 (kbit/s) = min(目标速率, lo基础限速)
+get_effective_rate() {
+    local iface="$1"
+    local target_rate="$2"
+    
+    if [ "$iface" = "lo" ]; then
+        # lo 接口：取 min(目标速率, 基础限速)
+        if [ "$target_rate" -gt "$LO_BASE_RATE_KBIT" ]; then
+            echo "$LO_BASE_RATE_KBIT"
+        else
+            echo "$target_rate"
+        fi
+    else
+        # 物理接口：直接使用目标速率
+        echo "$target_rate"
+    fi
+}
+
 # 探测目标
 get_probe_target() {
     local iface="$1"

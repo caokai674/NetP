@@ -404,7 +404,7 @@ run_markov_causal_scenario() {
         fi
 
         adjust_bandwidth "$INTERFACE" "$effective_bw"
-        adjust_ifb_bandwidth "$effective_bw"
+        adjust_ifb_bandwidth "$INTERFACE" "$effective_bw"
 
         # 显示状态
         show_markov_causal_status \
@@ -529,7 +529,7 @@ run_predefined_scenario() {
 
             # 同时调整上行和下行带宽
             adjust_bandwidth "$INTERFACE" "$effective_bw"
-            adjust_ifb_bandwidth "$effective_bw"
+            adjust_ifb_bandwidth "$INTERFACE" "$effective_bw"
         fi
 
         # 解析当前阶段用于显示
