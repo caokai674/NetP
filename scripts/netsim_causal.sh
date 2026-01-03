@@ -349,11 +349,13 @@ run_markov_causal_scenario() {
     echo ""
 
     # 同时设置上行和下行限速
+    # 使用与上行相同的配置参数确保对称
+    parse_queue_config "$QUEUE_WIFI_CONGESTED"
     echo "正在配置队列..."
     echo "  上行: tc htb (出站流量)"
     setup_queue_htb "$INTERFACE" "$QUEUE_WIFI_CONGESTED"
     echo "  下行: IFB (入站流量)"
-    setup_ifb_ingress "$INTERFACE" "$DEFAULT_BOTTLENECK_KBIT" 30 15
+    setup_ifb_ingress "$INTERFACE" "$Q_RATE" "$Q_BURST" "$Q_LIMIT" "$Q_TARGET"
 
     echo ""
     echo -e "${CYAN}════════════════════════════════════════════════════════════════${NC}"
@@ -454,7 +456,7 @@ run_predefined_scenario() {
     echo "  上行: tc htb (出站流量)"
     setup_queue_htb "$INTERFACE" "$bottleneck_config"
     echo "  下行: IFB (入站流量)"
-    setup_ifb_ingress "$INTERFACE" "$bottleneck_kbit" "$Q_LIMIT" "$Q_TARGET"
+    setup_ifb_ingress "$INTERFACE" "$bottleneck_kbit" "$Q_BURST" "$Q_LIMIT" "$Q_TARGET"
 
     echo ""
     echo -e "${CYAN}════════════════════════════════════════════════════════════════${NC}"

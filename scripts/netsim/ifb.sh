@@ -41,14 +41,16 @@ check_ifb_available() {
 # 参数：
 #   $1 - 物理网络接口（如 eth0, wlp6s0）
 #   $2 - 下行带宽限制 (kbit/s)
-#   $3 - 队列深度 (包数)
-#   $4 - fq_codel target (ms)
+#   $3 - 令牌桶突发 (KB)
+#   $4 - 队列深度 (包数)
+#   $5 - fq_codel target (ms)
 # =============================================================================
 setup_ifb_ingress() {
     local iface="$1"
     local rate_kbit="${2:-5000}"
-    local queue_limit="${3:-30}"
-    local target_ms="${4:-15}"
+    local burst_kb="${3:-16}"
+    local queue_limit="${4:-30}"
+    local target_ms="${5:-15}"
 
     echo "正在配置下行流量限速 (IFB)..."
 
@@ -80,7 +82,7 @@ setup_ifb_ingress() {
     tc class add dev "$IFB_DEV" parent 1: classid 1:10 htb \
         rate "${rate_kbit}kbit" \
         ceil "${rate_kbit}kbit" \
-        burst 16kb
+        burst "${burst_kb}kb"
 
     tc qdisc add dev "$IFB_DEV" parent 1:10 handle 10: fq_codel \
         limit "$queue_limit" \
@@ -90,6 +92,7 @@ setup_ifb_ingress() {
 
     echo "  IFB 设备: $IFB_DEV"
     echo "  下行带宽: ${rate_kbit} kbit/s"
+    echo "  令牌桶突发: ${burst_kb} KB"
     echo "  队列深度: ${queue_limit} 包"
     echo "  目标延迟: ${target_ms} ms"
 
