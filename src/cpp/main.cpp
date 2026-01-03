@@ -924,6 +924,57 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
     }
 
     /*
+     * 步骤2.5: 调试模式统计（基于内核预测值）
+     *
+     * 在训练之前收集准确性统计，使用内核上报的 risk_score 作为预测值，
+     * 确保统计的是真正的实时预测结果，而非训练后的值。
+     * 只统计有明确 ground_truth 的 TCP 样本。
+     */
+    if (g_dashboard) {
+        DebugStats* dbg = g_dashboard->get_debug_stats();
+        if (dbg) {
+            /* 只统计有明确真实标签的 TCP 样本 */
+            if (s->flow.proto == 6 && s->ground_truth != -1) {
+                /* 使用内核上报的预测值 */
+                bool predicted_high = (s->risk_score >= 50);
+                bool actual_loss = (s->ground_truth == 1);
+
+                /* 更新混淆矩阵 */
+                if (predicted_high && actual_loss) {
+                    dbg->true_positive.fetch_add(1, std::memory_order_relaxed);
+                } else if (predicted_high && !actual_loss) {
+                    dbg->false_positive.fetch_add(1, std::memory_order_relaxed);
+                } else if (!predicted_high && !actual_loss) {
+                    dbg->true_negative.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    dbg->false_negative.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+
+            /* 记录最近样本信息 */
+            dbg->last_prediction.store(s->risk_score * 100, std::memory_order_relaxed);
+            dbg->last_target.store(s->ground_truth == 1 ? 10000 : 0, std::memory_order_relaxed);
+
+            /* 计算预测误差 */
+            int target_val = (s->ground_truth == 1) ? 100 : 0;
+            int error = abs(s->risk_score - target_val);
+            dbg->last_gradient.store(error * 100, std::memory_order_relaxed);
+
+            /* 记录最近输入特征 */
+            for (int i = 0; i < INPUT_DIM; i++) {
+                dbg->last_input[i].store((int)(input[i] * 100), std::memory_order_relaxed);
+            }
+
+            /* 更新样本计数（累加而非覆盖）*/
+            if (s->flow.proto == 6) {
+                dbg->active_tcp_flows.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                dbg->active_udp_flows.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    /*
      * 步骤3: 训练逻辑（TCP/UDP 双模训练）
      *
      * TCP 流：使用自身 ACK 反馈作为 Ground Truth
@@ -1054,46 +1105,6 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
 
         if (g_dashboard) {
             g_dashboard->train_count = train_count;
-
-            /* 调试模式：懒收集准确性统计和样本信息 */
-            DebugStats* dbg = g_dashboard->get_debug_stats();
-            if (dbg) {
-                /* 获取最近一次前向传播的预测值 */
-                float prediction = nn_engine->output;
-                bool predicted_high = (prediction >= 50.0f);
-                bool actual_loss = (target >= 50.0f);
-
-                /* 更新混淆矩阵（使用 relaxed 内存序减少开销）*/
-                if (predicted_high && actual_loss) {
-                    dbg->true_positive.fetch_add(1, std::memory_order_relaxed);
-                } else if (predicted_high && !actual_loss) {
-                    dbg->false_positive.fetch_add(1, std::memory_order_relaxed);
-                } else if (!predicted_high && !actual_loss) {
-                    dbg->true_negative.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    dbg->false_negative.fetch_add(1, std::memory_order_relaxed);
-                }
-
-                /* 记录最近样本信息（×100 缩放存储）*/
-                dbg->last_prediction.store((int)(prediction * 100), std::memory_order_relaxed);
-                dbg->last_target.store((int)(target * 100), std::memory_order_relaxed);
-
-                /* 计算梯度大小（使用输出误差作为近似）*/
-                float grad = fabsf(prediction - target) / 100.0f;
-                dbg->last_gradient.store((int)(grad * 10000), std::memory_order_relaxed);
-
-                /* 记录最近输入特征 */
-                for (int i = 0; i < INPUT_DIM; i++) {
-                    dbg->last_input[i].store((int)(input[i] * 100), std::memory_order_relaxed);
-                }
-
-                /* 更新活跃流统计 */
-                if (s->flow.proto == 6) {
-                    dbg->active_tcp_flows.store(s->flow.saddr, std::memory_order_relaxed);
-                } else {
-                    dbg->active_udp_flows.store(s->flow.saddr, std::memory_order_relaxed);
-                }
-            }
         }
     }
 
