@@ -85,45 +85,56 @@ setup_queue_htb() {
         echo "  [lo 限速] 原始速率 ${Q_RATE}kbit/s → 有效速率 ${effective_rate}kbit/s"
     fi
 
-    # 清理旧配置
-    tc qdisc del dev "$iface" root 2>/dev/null || true
+    # 检查是否存在 clsact qdisc（NetPredictor 使用它）
+    local has_clsact=false
+    if tc qdisc show dev "$iface" 2>/dev/null | grep -q "clsact"; then
+        has_clsact=true
+        echo "  [兼容模式] 检测到 clsact qdisc，使用 netem rate 限速"
+    fi
 
-    # 第一层：HTB 根队列规则
-    # HTB (Hierarchical Token Bucket) 实现分层带宽控制
-    # default 10 表示未分类流量走 class 1:10
-    tc qdisc add dev "$iface" root handle 1: htb default 10
+    if [ "$has_clsact" = true ]; then
+        # 兼容模式：使用 netem rate 限速（不破坏 clsact）
+        # netem 可以挂载在 clsact 的 egress 方向
+        # 先删除可能存在的旧 netem
+        tc qdisc del dev "$iface" root netem 2>/dev/null || true
+        
+        # 使用 tc filter + netem 在 clsact egress 上限速
+        # 注意：这种方式限速精度略低于 htb，但能与 BPF 共存
+        tc filter del dev "$iface" egress prio 100 2>/dev/null || true
+        
+        # 添加 netem qdisc 作为 clsact 的子 qdisc（通过 filter）
+        # 使用 matchall + action police 做限速
+        tc filter add dev "$iface" egress prio 100 protocol all matchall \
+            action police rate "${effective_rate}kbit" burst "${Q_BURST}kb" \
+            conform-exceed drop/pipe 2>/dev/null || {
+            echo "  警告: 无法在 clsact 上添加限速，尝试备用方案..."
+            # 备用方案：直接用 netem rate（会影响所有流量）
+            tc qdisc add dev "$iface" root netem rate "${effective_rate}kbit" limit "$Q_LIMIT" 2>/dev/null || true
+        }
+    else
+        # 标准模式：使用 HTB（无 clsact 冲突）
+        # 清理旧配置
+        tc qdisc del dev "$iface" root 2>/dev/null || true
 
-    # 第二层：流量类定义
-    # rate: 保证带宽（服务率 μ）
-    # ceil: 最大带宽（允许借用）
-    # burst: 令牌桶大小（允许突发量）
-    tc class add dev "$iface" parent 1: classid 1:10 htb \
-        rate "${effective_rate}kbit" \
-        ceil "${effective_rate}kbit" \
-        burst "${Q_BURST}kb"
+        # 第一层：HTB 根队列规则
+        tc qdisc add dev "$iface" root handle 1: htb default 10
 
-    # 第三层：叶子队列规则 - fq_codel
-    # fq_codel = Fair Queuing + Controlled Delay
-    #   - 公平队列：每条流独立队列，防止单流独占
-    #   - CoDel AQM：当排队延迟超过 target 时主动丢包
-    #
-    # 参数说明：
-    #   limit: 队列深度（包数），满后尾丢
-    #   target: 目标排队延迟，超过后 AQM 开始丢包
-    #   interval: 测量周期
-    #   flows: 并发流哈希桶数
-    tc qdisc add dev "$iface" parent 1:10 handle 10: fq_codel \
-        limit "$Q_LIMIT" \
-        target "${Q_TARGET}ms" \
-        interval 100ms \
-        flows 1024
+        # 第二层：流量类定义
+        tc class add dev "$iface" parent 1: classid 1:10 htb \
+            rate "${effective_rate}kbit" \
+            ceil "${effective_rate}kbit" \
+            burst "${Q_BURST}kb"
+
+        # 第三层：叶子队列规则 - fq_codel
+        tc qdisc add dev "$iface" parent 1:10 handle 10: fq_codel \
+            limit "$Q_LIMIT" \
+            target "${Q_TARGET}ms" \
+            interval 100ms \
+            flows 1024
+    fi
 
     # 可选：添加传播延迟
-    # 使用 IFB (Intermediate Functional Block) 会更精确，但这里简化处理
-    # 注意：netem 作为叶子会覆盖 fq_codel，所以如果需要传播延迟要用其他方式
     if [ "$prop_delay" -gt 0 ]; then
-        # 方案：在 ingress 方向用 netem（需要 IFB）
-        # 这里暂时跳过，因为会增加复杂度
         echo "提示: 传播延迟 ${prop_delay}ms 需要 IFB 支持，暂未启用" >&2
     fi
 
@@ -242,10 +253,19 @@ adjust_bandwidth() {
     local effective_rate
     effective_rate=$(get_effective_rate "$iface" "$new_rate")
 
-    # 直接修改 class 的 rate（无需重建整个 qdisc）
-    tc class change dev "$iface" parent 1: classid 1:10 htb \
-        rate "${effective_rate}kbit" \
-        ceil "${effective_rate}kbit" 2>/dev/null || true
+    # 检查是否使用 clsact 兼容模式
+    if tc qdisc show dev "$iface" 2>/dev/null | grep -q "clsact"; then
+        # clsact 模式：更新 police filter
+        tc filter del dev "$iface" egress prio 100 2>/dev/null || true
+        tc filter add dev "$iface" egress prio 100 protocol all matchall \
+            action police rate "${effective_rate}kbit" burst 16kb \
+            conform-exceed drop/pipe 2>/dev/null || true
+    else
+        # HTB 模式：直接修改 class 的 rate
+        tc class change dev "$iface" parent 1: classid 1:10 htb \
+            rate "${effective_rate}kbit" \
+            ceil "${effective_rate}kbit" 2>/dev/null || true
+    fi
 }
 
 # =============================================================================
