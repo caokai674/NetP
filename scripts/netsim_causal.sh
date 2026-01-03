@@ -55,22 +55,22 @@ source "$SCRIPT_DIR/netsim/ifb.sh"
 # 参数解析
 # =============================================================================
 INTERFACE="${1:-lo}"
-SCENARIO="${2:-markov}"
+MARKOV_INTENSITY="${2:-5}"
 DURATION="${3:-6000}"
-MARKOV_INTENSITY="${4:-5}"
+SCENARIO="${4:-markov}"
 
 # 帮助信息
 if [[ "$1" == "--help" ]] || [[ "$1" == "-h" ]]; then
-    echo "用法: $0 [接口] [场景] [时长] [激烈程度]"
+    echo "用法: $0 [接口] [激烈程度] [时长] [场景]"
     echo ""
     echo "功能: 接管网卡的上行和下行流量，动态调整带宽限制，模拟网络拥塞"
     echo "      脚本不产生流量，请自行产生网络活动（浏览网页、下载、看视频等）"
     echo ""
     echo "位置参数:"
     echo "  接口       网络接口名 (默认: lo)"
-    echo "  场景       测试场景 (默认: markov)"
-    echo "  时长       持续秒数 (默认: 6000)"
     echo "  激烈程度   马尔可夫强度 1-10 (默认: 5)"
+    echo "  时长       持续秒数 (默认: 6000)"
+    echo "  场景       测试场景 (默认: markov)"
     echo ""
     echo "场景选项:"
     echo "  markov        - 马尔可夫随机场景（推荐）"
@@ -81,7 +81,7 @@ if [[ "$1" == "--help" ]] || [[ "$1" == "-h" ]]; then
     echo "  incast        - 微突发"
     echo ""
     echo "示例:"
-    echo "  sudo $0 wlp6s0 markov 60 7"
+    echo "  sudo $0 wlp6s0 7 60 markov"
     exit 0
 fi
 

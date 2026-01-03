@@ -1,4 +1,4 @@
-# NetPredictor V-Max+ 项目概览
+# NetPredictor 项目概览
 
 ## 项目目的
 基于内核态边缘智能的网络拥塞预判与主动补偿系统，使用 eBPF 实现纳秒级实时推理。

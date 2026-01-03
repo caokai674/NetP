@@ -76,14 +76,14 @@ declare -gA CAUSAL_MARKOV_STATE_SEVERITY=(
 #
 declare -gA CAUSAL_MARKOV_STATE_PARAMS=(
     #               load_base:load_range:bw_factor
-    [NORMAL]="75:20:100"           # 75% ±20%，基础负载较高
-    [BUILDING]="105:15:100"        # 105% ±15%，已经开始积压
-    [RECOVERING]="85:15:100"       # 85% ±15%，恢复中但仍有压力
-    [BANDWIDTH_DROP]="100:15:40"   # 100% ±15%，带宽降至40%（等效 250%）
-    [CONGESTED]="145:20:100"       # 145% ±20%，明显过载
-    [BURST]="320:80:100"           # 320% ±80%，强力突发冲击
-    [INCAST]="500:150:100"         # 500% ±150%，严重微突发
-    [SEVERE]="220:40:100"          # 220% ±40%，严重过载
+    [NORMAL]="68:18:100"           # 68% ±18%，中等基础负载
+    [BUILDING]="100:15:100"        # 100% ±15%，临界积压
+    [RECOVERING]="80:15:100"       # 80% ±15%，恢复中
+    [BANDWIDTH_DROP]="95:15:40"    # 95% ±15%，带宽降至40%（等效 238%）
+    [CONGESTED]="138:20:100"       # 138% ±20%，中等过载
+    [BURST]="300:75:100"           # 300% ±75%，中等突发强度
+    [INCAST]="475:140:100"         # 475% ±140%，中等微突发强度
+    [SEVERE]="205:38:100"          # 205% ±38%，中等严重过载
 )
 
 # =============================================================================
@@ -133,75 +133,75 @@ declare -gA CAUSAL_MARKOV_STATE_DURATION=(
 #
 declare -gA CAUSAL_MARKOV_TRANSITION=(
     # -------------------------------------------------------------------------
-    # 从 NORMAL 状态出发（降低停留概率，加快恶化）
+    # 从 NORMAL 状态出发（中等停留概率）
     # -------------------------------------------------------------------------
-    [NORMAL:NORMAL]=300               # 降低保持正常的概率
-    [NORMAL:BUILDING]=380             # 大概率进入积压
-    [NORMAL:BURST]=150                # 提高突发概率
-    [NORMAL:BANDWIDTH_DROP]=100       # 提高带宽下降概率
+    [NORMAL:NORMAL]=375               # 中等保持正常的概率
+    [NORMAL:BUILDING]=330             # 中等进入积压概率
+    [NORMAL:BURST]=135                # 中等突发概率
+    [NORMAL:BANDWIDTH_DROP]=90        # 中等带宽下降概率
     [NORMAL:INCAST]=70                # 微突发
 
     # -------------------------------------------------------------------------
-    # 从 BUILDING 状态出发（积压更容易恶化）
+    # 从 BUILDING 状态出发（中等恢复和恶化概率）
     # -------------------------------------------------------------------------
-    [BUILDING:NORMAL]=80              # 降低恢复概率
-    [BUILDING:BUILDING]=250           # 保持积压状态
-    [BUILDING:CONGESTED]=350          # 提高恶化概率
-    [BUILDING:BURST]=150              # 遭遇突发
-    [BUILDING:BANDWIDTH_DROP]=100     # 带宽下降
+    [BUILDING:NORMAL]=115             # 中等恢复概率
+    [BUILDING:BUILDING]=275           # 保持积压状态
+    [BUILDING:CONGESTED]=315          # 中等恶化概率
+    [BUILDING:BURST]=135              # 中等遭遇突发概率
+    [BUILDING:BANDWIDTH_DROP]=90      # 中等带宽下降概率
     [BUILDING:INCAST]=70              # 微突发
 
     # -------------------------------------------------------------------------
-    # 从 CONGESTED 状态出发（拥塞更持久）
+    # 从 CONGESTED 状态出发（中等恢复和持久性）
     # -------------------------------------------------------------------------
-    [CONGESTED:BUILDING]=80           # 降低缓解概率
-    [CONGESTED:CONGESTED]=400         # 提高保持拥塞概率
-    [CONGESTED:SEVERE]=280            # 提高恶化为严重概率
-    [CONGESTED:RECOVERING]=140        # 降低恢复概率
+    [CONGESTED:BUILDING]=115          # 中等缓解概率
+    [CONGESTED:CONGESTED]=350         # 中等保持拥塞概率
+    [CONGESTED:SEVERE]=240            # 中等恶化为严重概率
+    [CONGESTED:RECOVERING]=195        # 中等恢复概率
     [CONGESTED:BURST]=50              # 拥塞期间遭遇突发
     [CONGESTED:INCAST]=50             # 拥塞期间遭遇微突发
 
     # -------------------------------------------------------------------------
-    # 从 SEVERE 状态出发（严重状态更持久）
+    # 从 SEVERE 状态出发（中等恢复和持久性）
     # -------------------------------------------------------------------------
-    [SEVERE:CONGESTED]=150            # 降低缓解概率
-    [SEVERE:SEVERE]=500               # 提高保持严重概率
-    [SEVERE:RECOVERING]=280           # 降低恢复概率
-    [SEVERE:BANDWIDTH_DROP]=70        # 严重拥塞时带宽下降
+    [SEVERE:CONGESTED]=175            # 中等缓解概率
+    [SEVERE:SEVERE]=450               # 中等保持严重概率
+    [SEVERE:RECOVERING]=315           # 中等恢复概率
+    [SEVERE:BANDWIDTH_DROP]=60        # 中等严重拥塞时带宽下降概率
 
     # -------------------------------------------------------------------------
-    # 从 RECOVERING 状态出发（恢复更难）
+    # 从 RECOVERING 状态出发（中等恢复成功率）
     # -------------------------------------------------------------------------
-    [RECOVERING:NORMAL]=200           # 降低完全恢复概率
-    [RECOVERING:BUILDING]=300         # 提高恢复不完全概率
+    [RECOVERING:NORMAL]=240           # 中等完全恢复概率
+    [RECOVERING:BUILDING]=290         # 中等恢复不完全概率
     [RECOVERING:RECOVERING]=200       # 继续恢复中
-    [RECOVERING:CONGESTED]=180        # 提高恢复失败概率
+    [RECOVERING:CONGESTED]=150        # 中等恢复失败概率
     [RECOVERING:BURST]=70             # 恢复期间遭遇突发
     [RECOVERING:INCAST]=50            # 恢复期间遭遇微突发
 
     # -------------------------------------------------------------------------
-    # 从 BURST 状态出发（突发后果更严重）
+    # 从 BURST 状态出发（中等突发后果）
     # -------------------------------------------------------------------------
-    [BURST:CONGESTED]=300             # 突发导致拥塞
-    [BURST:SEVERE]=400                # 提高突发导致严重拥塞概率
-    [BURST:RECOVERING]=150            # 降低快速恢复概率
-    [BURST:BURST]=150                 # 提高连续突发概率
+    [BURST:CONGESTED]=275             # 中等突发导致拥塞概率
+    [BURST:SEVERE]=350                # 中等突发导致严重拥塞概率
+    [BURST:RECOVERING]=200            # 中等快速恢复概率
+    [BURST:BURST]=175                 # 中等连续突发概率
 
     # -------------------------------------------------------------------------
-    # 从 INCAST 状态出发（微突发后果更严重）
+    # 从 INCAST 状态出发（中等微突发后果）
     # -------------------------------------------------------------------------
-    [INCAST:CONGESTED]=250            # 微突发导致拥塞
-    [INCAST:SEVERE]=450               # 提高微突发导致严重概率
-    [INCAST:RECOVERING]=100           # 降低恢复概率
-    [INCAST:INCAST]=200               # 提高连续微突发概率
+    [INCAST:CONGESTED]=225            # 中等微突发导致拥塞概率
+    [INCAST:SEVERE]=400               # 中等微突发导致严重概率
+    [INCAST:RECOVERING]=175           # 中等恢复概率
+    [INCAST:INCAST]=200               # 中等连续微突发概率
 
     # -------------------------------------------------------------------------
-    # 从 BANDWIDTH_DROP 状态出发（带宽下降更持久）
+    # 从 BANDWIDTH_DROP 状态出发（中等恢复概率）
     # -------------------------------------------------------------------------
-    [BANDWIDTH_DROP:NORMAL]=100       # 降低恢复概率
-    [BANDWIDTH_DROP:BUILDING]=200     # 带宽恢复但有积压
-    [BANDWIDTH_DROP:BANDWIDTH_DROP]=450  # 提高持续低迷概率
-    [BANDWIDTH_DROP:CONGESTED]=250    # 提高恶化为拥塞概率
+    [BANDWIDTH_DROP:NORMAL]=125       # 中等恢复概率
+    [BANDWIDTH_DROP:BUILDING]=225     # 带宽恢复但有积压
+    [BANDWIDTH_DROP:BANDWIDTH_DROP]=400  # 中等持续低迷概率
+    [BANDWIDTH_DROP:CONGESTED]=250    # 中等恶化为拥塞概率
 )
 
 # =============================================================================

@@ -1,5 +1,5 @@
 /*
- * main.cpp - NetPredictor V-Max+ 用户态控制程序
+ * main.cpp - NetPredictor 用户态控制程序
  *
  * 本文件是 NetPredictor 系统的"大脑"，运行在用户空间，负责：
  *   - 接收内核态 eBPF 程序通过 RingBuffer 发送的训练样本
@@ -108,6 +108,9 @@
 static std::atomic<bool> running{true};
 static_assert(std::atomic<bool>::is_always_lock_free,
               "atomic<bool> must be lock-free for signal handler safety");
+
+/* 调试模式标志（--debug 启用）*/
+static bool g_debug_mode = false;
 
 /* 网卡和 TC 挂载状态 */
 static char g_ifname[64] = {0};
@@ -1051,6 +1054,46 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
 
         if (g_dashboard) {
             g_dashboard->train_count = train_count;
+
+            /* 调试模式：懒收集准确性统计和样本信息 */
+            DebugStats* dbg = g_dashboard->get_debug_stats();
+            if (dbg) {
+                /* 获取最近一次前向传播的预测值 */
+                float prediction = nn_engine->output;
+                bool predicted_high = (prediction >= 50.0f);
+                bool actual_loss = (target >= 50.0f);
+
+                /* 更新混淆矩阵（使用 relaxed 内存序减少开销）*/
+                if (predicted_high && actual_loss) {
+                    dbg->true_positive.fetch_add(1, std::memory_order_relaxed);
+                } else if (predicted_high && !actual_loss) {
+                    dbg->false_positive.fetch_add(1, std::memory_order_relaxed);
+                } else if (!predicted_high && !actual_loss) {
+                    dbg->true_negative.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    dbg->false_negative.fetch_add(1, std::memory_order_relaxed);
+                }
+
+                /* 记录最近样本信息（×100 缩放存储）*/
+                dbg->last_prediction.store((int)(prediction * 100), std::memory_order_relaxed);
+                dbg->last_target.store((int)(target * 100), std::memory_order_relaxed);
+
+                /* 计算梯度大小（使用输出误差作为近似）*/
+                float grad = fabsf(prediction - target) / 100.0f;
+                dbg->last_gradient.store((int)(grad * 10000), std::memory_order_relaxed);
+
+                /* 记录最近输入特征 */
+                for (int i = 0; i < INPUT_DIM; i++) {
+                    dbg->last_input[i].store((int)(input[i] * 100), std::memory_order_relaxed);
+                }
+
+                /* 更新活跃流统计 */
+                if (s->flow.proto == 6) {
+                    dbg->active_tcp_flows.store(s->flow.saddr, std::memory_order_relaxed);
+                } else {
+                    dbg->active_udp_flows.store(s->flow.saddr, std::memory_order_relaxed);
+                }
+            }
         }
     }
 
@@ -1089,7 +1132,7 @@ void print_stats() {
         "Clones Blocked" /* 三层防线拦截计数 */
     };
 
-    std::cout << "\n=== NetPredictor V-Max+ Statistics ===" << std::endl;
+    std::cout << "\n===   NetPredictor    Statistics   ===" << std::endl;
 
     for (int i = 0; i < 9; i++) {
         __u32 key = i;
@@ -1270,9 +1313,19 @@ int main(int argc, char *argv[]) {
         Dashboard::print_init_step("No saved weights found, using Xavier initialization");
     }
 
+    /* 命令行参数解析 */
     const char *ifname = "eth0";
-    if (argc > 1) {
-        ifname = argv[1];
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--debug") == 0) {
+            g_debug_mode = true;
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            std::cout << "Usage: " << argv[0] << " [INTERFACE] [--debug]\n"
+                      << "  INTERFACE   Network interface (default: eth0)\n"
+                      << "  --debug     Enable debug mode with accuracy stats\n";
+            return 0;
+        } else {
+            ifname = argv[i];
+        }
     }
 
     strncpy(g_ifname, ifname, sizeof(g_ifname) - 1);
@@ -1280,6 +1333,9 @@ int main(int argc, char *argv[]) {
 
     atexit(atexit_handler);
     Dashboard::print_banner(ifname);
+    if (g_debug_mode) {
+        std::cout << " \033[33m[DEBUG MODE ENABLED]\033[0m\n" << std::flush;
+    }
 
     /* 阶段2: 加载 eBPF 程序 */
     struct bpf_object *obj = bpf_object__open_file("src/bpf/core.bpf.o", NULL);
@@ -1472,6 +1528,9 @@ int main(int argc, char *argv[]) {
     g_dashboard = std::make_unique<Dashboard>(ifname, stats_map_fd);
     g_dashboard->warmup_mode = warmup_mode;
     g_dashboard->warmup_progress = warmup_mode ? 0 : 100;
+    if (g_debug_mode) {
+        g_dashboard->enable_debug();
+    }
     g_dashboard->start();
 
     /* 阶段8: 主事件循环 */
@@ -1551,7 +1610,7 @@ int main(int argc, char *argv[]) {
 
     /* unique_ptr 会自动释放资源，无需手动 delete */
 
-    std::cout << "NetPredictor V-Max stopped. Total training samples: "
+    std::cout << "NetPredictor stopped. Total training samples: "
               << train_count << std::endl;
 
     return 0;

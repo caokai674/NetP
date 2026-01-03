@@ -58,7 +58,40 @@
 #include <thread>
 #include <string>
 #include <cstring>
+#include <array>
 #include <bpf/bpf.h>
+#include "../common.h"
+
+/* --------------------------------------------------------------------------
+ * DebugStats - 调试模式统计数据
+ * --------------------------------------------------------------------------
+ *
+ * 仅在 --debug 模式下收集，用于评估预测准确性和监控神经网络状态。
+ * 采用懒收集策略：非 debug 模式下零开销。
+ */
+struct DebugStats {
+    /* 预测准确性统计（混淆矩阵）*/
+    std::atomic<uint64_t> true_positive{0};   /* 预测高风险且实际丢包 */
+    std::atomic<uint64_t> false_positive{0};  /* 预测高风险但无丢包 */
+    std::atomic<uint64_t> true_negative{0};   /* 预测低风险且无丢包 */
+    std::atomic<uint64_t> false_negative{0};  /* 预测低风险但实际丢包 */
+
+    /* 神经网络状态（最近一次训练）*/
+    std::atomic<int> last_prediction{0};      /* 最近预测值 (×100 缩放) */
+    std::atomic<int> last_target{0};          /* 最近目标值 (×100 缩放) */
+    std::atomic<int> last_gradient{0};        /* 最近梯度大小 (×10000 缩放) */
+
+    /* 最近样本特征（7维，×100 缩放存储）*/
+    std::array<std::atomic<int>, INPUT_DIM> last_input{};
+
+    /* 活跃流统计 */
+    std::atomic<uint32_t> active_tcp_flows{0};
+    std::atomic<uint32_t> active_udp_flows{0};
+
+    DebugStats() {
+        for (auto& v : last_input) v.store(0, std::memory_order_relaxed);
+    }
+};
 
 /* --------------------------------------------------------------------------
  * Dashboard 类 - 实时监控仪表盘
@@ -146,6 +179,11 @@ public:
     std::atomic<int> adaptive_target_low_pct{0};  /* 目标误判率区间下限 */
     std::atomic<int> adaptive_target_high_pct{0}; /* 目标误判率区间上限 */
 
+    /* ----------------------------------------------------------------------
+     * 调试模式数据（仅 --debug 启用时有效）
+     * ---------------------------------------------------------------------- */
+    DebugStats* debug_stats{nullptr};             /* 调试统计数据指针 */
+
 private:
     /* ----------------------------------------------------------------------
      * 私有成员变量
@@ -194,6 +232,10 @@ public:
      */
     ~Dashboard() {
         stop();
+        if (debug_stats) {
+            delete debug_stats;
+            debug_stats = nullptr;
+        }
     }
 
     /*
@@ -225,6 +267,28 @@ public:
     }
 
     /*
+     * enable_debug - 启用调试模式
+     *
+     * 分配调试统计数据结构。采用懒分配策略：
+     * 只有在显式调用此方法时才分配内存，非 debug 模式零开销。
+     */
+    void enable_debug() {
+        if (!debug_stats) {
+            debug_stats = new DebugStats();
+        }
+    }
+
+    /*
+     * get_debug_stats - 获取调试统计指针
+     *
+     * 返回调试统计数据指针，用于主线程更新统计信息。
+     * 如果未启用调试模式，返回 nullptr。
+     */
+    DebugStats* get_debug_stats() const {
+        return debug_stats;
+    }
+
+    /*
      * print_banner - 打印启动横幅
      *
      * 在程序启动时显示一个美观的欢迎界面，包含项目名称和基本配置信息。
@@ -237,7 +301,7 @@ public:
     static void print_banner(const std::string& ifname) {
         std::cout << "\033[2J\033[H";
         std::cout << "╔═══════════════════════════════════════════════════╗\n";
-        std::cout << "║     NetPredictor V-Max+ · Kernel AI Engine        ║\n";
+        std::cout << "║         NetPredictor · Kernel AI Engine           ║\n";
         std::cout << "╠═══════════════════════════════════════════════════╣\n";
         std::cout << "║  Interface: " << std::left << std::setw(38) << ifname << "║\n";
         std::cout << "║  Mode: TCP White-box + UDP Probe-Assisted         ║\n";
@@ -509,6 +573,77 @@ private:
             oss.str(""); oss.clear();
             oss << "           Target: [" << std::setw(4) << std::fixed << std::setprecision(1)
                 << target_low << "% - " << std::setw(4) << target_high << "%]";
+            lines.push_back(make_padded_line(oss.str()));
+        }
+
+        /* 调试面板（仅 debug 模式显示）*/
+        if (debug_stats) {
+            lines.push_back("├─────────────────────────────────────────────────────┤");
+            lines.push_back("│ \033[33m[DEBUG]\033[0m                                             │");
+
+            /* 准确性统计 */
+            uint64_t tp = debug_stats->true_positive.load(std::memory_order_relaxed);
+            uint64_t fp = debug_stats->false_positive.load(std::memory_order_relaxed);
+            uint64_t tn = debug_stats->true_negative.load(std::memory_order_relaxed);
+            uint64_t fn = debug_stats->false_negative.load(std::memory_order_relaxed);
+
+            float precision = (tp + fp > 0) ? tp * 100.0f / (tp + fp) : 0.0f;
+            float recall = (tp + fn > 0) ? tp * 100.0f / (tp + fn) : 0.0f;
+            float f1 = (precision + recall > 0) ? 2 * precision * recall / (precision + recall) : 0.0f;
+
+            oss.str(""); oss.clear();
+            oss << " Accuracy  Prec: " << std::setw(5) << std::fixed << std::setprecision(1) << precision
+                << "%  Recall: " << std::setw(5) << recall << "%";
+            lines.push_back(make_padded_line(oss.str()));
+
+            oss.str(""); oss.clear();
+            oss << "           F1: " << std::setw(5) << std::fixed << std::setprecision(1) << f1
+                << "%  TP:" << std::setw(4) << tp << " FP:" << std::setw(4) << fp;
+            lines.push_back(make_padded_line(oss.str()));
+
+            oss.str(""); oss.clear();
+            oss << "                 TN:" << std::setw(4) << tn << " FN:" << std::setw(4) << fn;
+            lines.push_back(make_padded_line(oss.str()));
+
+            lines.push_back("├─────────────────────────────────────────────────────┤");
+
+            /* 最近样本信息 */
+            float last_pred = debug_stats->last_prediction.load(std::memory_order_relaxed) / 100.0f;
+            float last_tgt = debug_stats->last_target.load(std::memory_order_relaxed) / 100.0f;
+            float last_grad = debug_stats->last_gradient.load(std::memory_order_relaxed) / 10000.0f;
+
+            oss.str(""); oss.clear();
+            oss << " Last      Pred: " << std::setw(5) << std::fixed << std::setprecision(1) << last_pred
+                << "%  Target: " << std::setw(5) << last_tgt << "%";
+            lines.push_back(make_padded_line(oss.str()));
+
+            oss.str(""); oss.clear();
+            oss << "           Grad: " << std::setw(8) << std::fixed << std::setprecision(4) << last_grad;
+            lines.push_back(make_padded_line(oss.str()));
+
+            /* 最近输入特征 */
+            oss.str(""); oss.clear();
+            oss << " Features  D0:" << std::setw(4) << debug_stats->last_input[0].load(std::memory_order_relaxed) / 100.0f
+                << " D1:" << std::setw(4) << debug_stats->last_input[1].load(std::memory_order_relaxed) / 100.0f
+                << " D2:" << std::setw(4) << debug_stats->last_input[2].load(std::memory_order_relaxed) / 100.0f;
+            lines.push_back(make_padded_line(oss.str()));
+
+            oss.str(""); oss.clear();
+            oss << "           D3:" << std::setw(4) << debug_stats->last_input[3].load(std::memory_order_relaxed) / 100.0f
+                << " D4:" << std::setw(4) << debug_stats->last_input[4].load(std::memory_order_relaxed) / 100.0f
+                << " D5:" << std::setw(4) << debug_stats->last_input[5].load(std::memory_order_relaxed) / 100.0f;
+            lines.push_back(make_padded_line(oss.str()));
+
+            oss.str(""); oss.clear();
+            oss << "           D6:" << std::setw(4) << debug_stats->last_input[6].load(std::memory_order_relaxed) / 100.0f;
+            lines.push_back(make_padded_line(oss.str()));
+
+            lines.push_back("├─────────────────────────────────────────────────────┤");
+
+            /* 活跃流统计 */
+            oss.str(""); oss.clear();
+            oss << " Flows     TCP: " << std::setw(5) << debug_stats->active_tcp_flows.load(std::memory_order_relaxed)
+                << "  UDP: " << std::setw(5) << debug_stats->active_udp_flows.load(std::memory_order_relaxed);
             lines.push_back(make_padded_line(oss.str()));
         }
 
