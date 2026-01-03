@@ -51,6 +51,8 @@
 
 #include <iostream>
 #include <iomanip>
+#include <sstream>
+#include <vector>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -152,6 +154,8 @@ private:
     std::chrono::steady_clock::time_point start_time_;    /* 程序启动时间戳 */
     int stats_map_fd_ = -1;                               /* 内核统计 Map 的文件描述符 */
     std::thread render_thread_;                           /* 后台渲染线程对象 */
+    int last_panel_lines_ = 0;                            /* 上次渲染的面板行数 */
+    bool first_render_ = true;                            /* 是否首次渲染 */
 
     /*
      * 速率计算所需的历史数据
@@ -162,6 +166,9 @@ private:
     uint64_t last_packets_ = 0;                           /* 上次采样时的包计数 */
     uint64_t last_train_ = 0;                             /* 上次采样时的训练计数 */
     std::chrono::steady_clock::time_point last_update_;   /* 上次采样的时间戳 */
+
+    /* 面板宽度常量（不含边框字符） */
+    static constexpr int PANEL_INNER_WIDTH = 53;
 
 public:
     /* ----------------------------------------------------------------------
@@ -196,6 +203,8 @@ public:
      * eBPF 事件，而渲染线程负责定时更新显示内容。
      */
     void start() {
+        first_render_ = true;
+        last_panel_lines_ = 0;
         running = true;
         render_thread_ = std::thread(&Dashboard::render_loop, this);
     }
@@ -286,7 +295,7 @@ private:
      *   5. 格式化并输出各个显示区域
      *
      * 使用 ANSI 转义序列实现"原地刷新"：
-     *   - \033[8;1H 将光标移动到第 8 行（跳过 banner）
+     *   - \033[N;1H 将光标移动到第 N 行（跳过 banner 和初始化消息）
      *   - \033[J    清除从当前位置到屏幕末尾的内容
      */
     void render_frame() {
@@ -373,109 +382,175 @@ private:
         /*
          * 界面渲染
          *
-         * 使用 ANSI 转义序列将光标移动到固定位置，然后清除旧内容并绘制新内容。
-         * 这样可以实现"原地刷新"效果，避免屏幕滚动。
+         * 使用向量收集所有要显示的行，然后一次性输出。
+         * 通过光标向上移动来实现"原地刷新"效果。
          */
-        std::cout << "\033[8;1H";  /* 移动光标到第 8 行第 1 列 */
-        std::cout << "\033[J";     /* 清除从当前位置到屏幕末尾 */
+        std::vector<std::string> lines;
+        std::ostringstream oss;
 
         /* 状态区域边框 */
-        std::cout << "┌─────────────────────────────────────────────────────┐\n";
+        lines.push_back("┌─────────────────────────────────────────────────────┐");
 
         /* 模式指示：预热模式显示进度条，运行模式显示运行时长 */
         if (warmup_mode.load()) {
             int prog = warmup_progress.load();
-            std::cout << "│ \033[33m▶ WARMUP\033[0m  Progress: ";
-            render_progress_bar(prog, 20);
-            std::cout << " " << std::setw(3) << prog << "%";
-            std::cout << std::setw(10) << "" << "│\n";
+            oss.str(""); oss.clear();
+            oss << "│ \033[33m>\033[0m WARMUP   Progress: ";
+            std::string bar = "[";
+            int filled = prog * 20 / 100;
+            for (int i = 0; i < 20; i++) bar += (i < filled) ? "=" : "-";
+            bar += "]";
+            oss << bar << " " << std::setw(3) << prog << "%    │";
+            lines.push_back(oss.str());
         } else {
-            std::cout << "│ \033[32m● RUNNING\033[0m  Uptime: "
-                      << std::setfill('0') << std::setw(2) << hours << ":"
-                      << std::setw(2) << mins << ":"
-                      << std::setw(2) << secs << std::setfill(' ')
-                      << std::setw(23) << "" << "│\n";
+            oss.str(""); oss.clear();
+            oss << "│ \033[32mo\033[0m RUNNING  Uptime: "
+                << std::setfill('0') << std::setw(2) << hours << ":"
+                << std::setw(2) << mins << ":" << std::setw(2) << secs << std::setfill(' ')
+                << "                        │";
+            lines.push_back(oss.str());
         }
 
-        std::cout << "├─────────────────────────────────────────────────────┤\n";
+        lines.push_back("├─────────────────────────────────────────────────────┤");
 
         /* 流量统计区域 */
-        std::cout << "│ \033[36mTraffic\033[0m   Packets: " << std::setw(10) << format_number(packets)
-                  << "  (" << std::setw(6) << std::fixed << std::setprecision(0) << pps << " pps)  │\n";
-        std::cout << "│           Flows:   TCP " << std::setw(5) << tcp_flows
-                  << "  UDP " << std::setw(5) << udp_flows << std::setw(11) << "" << "│\n";
+        oss.str(""); oss.clear();
+        oss << " Traffic   Packets: " << std::setw(10) << format_number(packets)
+            << "  (" << std::setw(6) << std::fixed << std::setprecision(0) << pps << " pps)";
+        lines.push_back(make_padded_line(oss.str()));
 
-        std::cout << "├─────────────────────────────────────────────────────┤\n";
+        oss.str(""); oss.clear();
+        oss << "           Flows:   TCP " << std::setw(5) << tcp_flows
+            << "  UDP " << std::setw(5) << udp_flows;
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
 
         /* AI 统计区域 */
-        std::cout << "│ \033[35mAI\033[0m        Train: " << std::setw(8) << format_number(current_train)
-                  << "  (" << std::setw(4) << std::fixed << std::setprecision(1) << tps << " tps)     │\n";
-        std::cout << "│           Predict: " << std::setw(8) << format_number(predicted)
-                  << "  High-Risk: " << std::setw(6) << high_risk << "    │\n";
+        oss.str(""); oss.clear();
+        oss << " AI        Train: " << std::setw(8) << format_number(current_train)
+            << "  (" << std::setw(4) << std::fixed << std::setprecision(1) << tps << " tps)";
+        lines.push_back(make_padded_line(oss.str()));
 
-        std::cout << "├─────────────────────────────────────────────────────┤\n";
+        oss.str(""); oss.clear();
+        oss << "           Predict: " << std::setw(8) << format_number(predicted)
+            << "  High-Risk: " << std::setw(8) << high_risk;
+        lines.push_back(make_padded_line(oss.str()));
 
-        /* 优化效率区域（分开显示 TCP/UDP 门控效率）*/
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        /* 优化效率区域 */
         double tcp_gating_ratio = (gating_fast + gating_slow) > 0 ?
             gating_fast * 100.0 / (gating_fast + gating_slow) : 0;
         double udp_gating_ratio = (gating_fast_udp + gating_slow_udp) > 0 ?
             gating_fast_udp * 100.0 / (gating_fast_udp + gating_slow_udp) : 0;
 
-        std::cout << "│ \033[34mOptim\033[0m     Fast-Path: " << std::setw(5) << std::fixed << std::setprecision(1)
-                  << fast_ratio << "%                       │\n";
-        std::cout << "│           Gating TCP: " << std::setw(5) << tcp_gating_ratio << "%"
-                  << "  UDP: " << std::setw(5) << udp_gating_ratio << "%       │\n";
+        oss.str(""); oss.clear();
+        oss << " Optim     Fast-Path: " << std::setw(5) << std::fixed << std::setprecision(1)
+            << fast_ratio << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        oss << "           Gating TCP: " << std::setw(5) << std::fixed << std::setprecision(1)
+            << tcp_gating_ratio << "%  UDP: " << std::setw(5) << udp_gating_ratio << "%";
+        lines.push_back(make_padded_line(oss.str()));
 
         /* 动作统计区域 */
-        std::cout << "│ \033[33mAction\033[0m    QoS: " << std::setw(6) << qos_applied
-                  << "  Clone: " << std::setw(6) << clones_sent
-                  << "  Block: " << std::setw(4) << clones_blocked << " │\n";
+        oss.str(""); oss.clear();
+        oss << " Action    QoS: " << std::setw(6) << qos_applied
+            << "  Clone: " << std::setw(6) << clones_sent
+            << "  Block: " << std::setw(5) << clones_blocked;
+        lines.push_back(make_padded_line(oss.str()));
 
-        std::cout << "├─────────────────────────────────────────────────────┤\n";
+        lines.push_back("├─────────────────────────────────────────────────────┤");
 
-        /* 异常事件区域（聚合显示关键异常指标） */
+        /* 异常事件区域 */
         uint64_t loss = loss_events.load();
         uint64_t gmiss = gating_misses.load();
         uint64_t fuse = fuse_triggers.load();
 
-        std::cout << "│ \033[31mEvents\033[0m    Loss: " << std::setw(5) << loss
-                  << "  Gating-Miss: " << std::setw(4) << gmiss
-                  << "  Fuse: " << std::setw(2) << fuse << "  │\n";
+        oss.str(""); oss.clear();
+        oss << " Events    Loss: " << std::setw(5) << loss
+            << "  Gating-Miss: " << std::setw(5) << gmiss
+            << "  Fuse: " << std::setw(3) << fuse;
+        lines.push_back(make_padded_line(oss.str()));
 
-        /* 熔断状态警告（仅在熔断激活时显示） */
+        /* 熔断状态警告 */
         if (fuse_active.load()) {
-            std::cout << "│           \033[31m⚠ FUSE ACTIVE - Cloning Disabled\033[0m        │\n";
+            lines.push_back("│           \033[31m!! FUSE ACTIVE - Cloning Disabled\033[0m       │");
         }
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
 
         /* 侧信道探测状态区域 */
         int conf = probe_confidence.load();
-        std::cout << "├─────────────────────────────────────────────────────┤\n";
-        std::cout << "│ \033[32mProbe\033[0m     Conf: " << std::setw(3) << conf << "%"
-                  << "  Congestion: " << std::setw(3) << probe_congestion.load() << "%"
-                  << std::setw(13) << "" << "│\n";
+        oss.str(""); oss.clear();
+        oss << " Probe     Conf: " << std::setw(3) << conf << "%"
+            << "  Congestion: " << std::setw(3) << probe_congestion.load() << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
 
         /* 自适应门控状态区域 */
         int phase = adaptive_phase.load();
-        const char* phase_str = (phase == 0) ? "SILENT" : (phase == 1) ? "OBSERVE" : "ADAPT";
-        const char* phase_color = (phase == 0) ? "\033[33m" : (phase == 1) ? "\033[36m" : "\033[32m";
+        const char* phase_str = (phase == 0) ? "SILENT" : (phase == 1) ? "OBSERVE" : "ADAPT ";
         int thresh = adaptive_threshold.load();
         double miss_rate = adaptive_miss_rate_pct.load() / 100.0;
-        double target_low = adaptive_target_low_pct.load() / 100.0;
-        double target_high = adaptive_target_high_pct.load() / 100.0;
 
-        std::cout << "├─────────────────────────────────────────────────────┤\n";
-        std::cout << "│ \033[35mGating\033[0m    " << phase_color << std::setw(7) << phase_str << "\033[0m"
-                  << "  Thresh: " << std::setw(2) << thresh
-                  << "  Miss: " << std::setw(4) << std::fixed << std::setprecision(1) << miss_rate << "%"
-                  << "      │\n";
+        oss.str(""); oss.clear();
+        oss << " Gating    " << phase_str
+            << "  Thresh: " << std::setw(2) << thresh
+            << "  Miss: " << std::setw(5) << std::fixed << std::setprecision(1) << miss_rate << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
         if (phase == 2) {
-            std::cout << "│           Target: [" << std::setw(4) << std::fixed << std::setprecision(1) << target_low
-                      << "% - " << std::setw(4) << target_high << "%]"
-                      << std::setw(16) << "" << "│\n";
+            double target_low = adaptive_target_low_pct.load() / 100.0;
+            double target_high = adaptive_target_high_pct.load() / 100.0;
+            oss.str(""); oss.clear();
+            oss << "           Target: [" << std::setw(4) << std::fixed << std::setprecision(1)
+                << target_low << "% - " << std::setw(4) << target_high << "%]";
+            lines.push_back(make_padded_line(oss.str()));
         }
 
-        std::cout << "└─────────────────────────────────────────────────────┘\n";
-        std::cout << "  Press Ctrl+C to stop" << std::flush;
+        lines.push_back("└─────────────────────────────────────────────────────┘");
+        lines.push_back("  Press Ctrl+C to stop");
+
+        /* 计算本次渲染的行数 */
+        int current_lines = lines.size();
+
+        /*
+         * 光标控制：
+         * - 首次渲染：直接输出
+         * - 后续渲染：先向上移动到面板顶部，再逐行覆盖
+         */
+        if (!first_render_ && last_panel_lines_ > 0) {
+            /* 向上移动光标到面板顶部 */
+            std::cout << "\033[" << last_panel_lines_ << "A";
+            /* 移动到行首 */
+            std::cout << "\r";
+        }
+
+        /* 逐行输出，每行后清除行尾残留字符 */
+        for (const auto& line : lines) {
+            std::cout << line << "\033[K\n";
+        }
+        std::cout << std::flush;
+
+        /* 更新状态 */
+        first_render_ = false;
+        last_panel_lines_ = current_lines;
+    }
+
+    /*
+     * make_padded_line - 生成填充到固定宽度的行
+     *
+     * 自动计算需要填充的空格数，确保每行右边框对齐
+     */
+    std::string make_padded_line(const std::string& content) {
+        int content_len = content.length();
+        int padding = PANEL_INNER_WIDTH - content_len;
+        if (padding < 0) padding = 0;
+        return "│" + content + std::string(padding, ' ') + "│";
     }
 
     /*

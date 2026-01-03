@@ -15,6 +15,7 @@
 # =============================================================================
 
 source "$(dirname "${BASH_SOURCE[0]}")/config.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/models.sh"
 
 # =============================================================================
 # 状态变量（全局）
@@ -335,30 +336,9 @@ apply_dynamic_config() {
     # 延迟和抖动
     cmd+=" delay ${total_delay}ms ${jitter}ms distribution normal"
 
-    # 丢包映射（与 GE 模型稳态丢包率对齐）
-    # GE 稳态公式：loss_rate = p / (p + r)
-    #   LIGHT   (1:95)  -> 1.04%    对应 level 0-20
-    #   MEDIUM  (3:50)  -> 5.66%    对应 level 20-50
-    #   HEAVY   (8:15)  -> 34.78%   对应 level 50-80
-    #   EXTREME (15:8)  -> 65.22%   对应 level 80-100
+    # 丢包映射（使用统一函数）
     if [ "$loss_level" -gt 0 ]; then
-        local actual_loss=0
-        if [ "$loss_level" -le 20 ]; then
-            # 0-20 -> 0-1%（对齐 LIGHT 的 1%）
-            actual_loss=$(( loss_level / 20 ))
-        elif [ "$loss_level" -le 50 ]; then
-            # 20-50 -> 1-6%（对齐 MEDIUM 的 5.7%）
-            # 范围 30，增量 5%
-            actual_loss=$(( 1 + (loss_level - 20) * 5 / 30 ))
-        elif [ "$loss_level" -le 80 ]; then
-            # 50-80 -> 6-35%（对齐 HEAVY 的 35%）
-            # 范围 30，增量 29%
-            actual_loss=$(( 6 + (loss_level - 50) * 29 / 30 ))
-        else
-            # 80-100 -> 35-65%（对齐 EXTREME 的 65%）
-            # 范围 20，增量 30%
-            actual_loss=$(( 35 + (loss_level - 80) * 30 / 20 ))
-        fi
+        local actual_loss=$(loss_level_to_percent "$loss_level")
         [ $actual_loss -gt 0 ] && cmd+=" loss ${actual_loss}%"
     fi
 

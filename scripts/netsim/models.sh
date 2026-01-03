@@ -115,3 +115,26 @@ interpolate_loss_level() {
     local increment=$((diff * current / steps))
     echo $((from + increment))
 }
+
+# =============================================================================
+# 将丢包级别 (0-100) 映射为实际丢包率 (%)
+# 与 GE 模型稳态丢包率对齐:
+#   LIGHT   (1:95)  -> 1.04%    对应 level 0-20
+#   MEDIUM  (3:50)  -> 5.66%    对应 level 20-50
+#   HEAVY   (8:15)  -> 34.78%   对应 level 50-80
+#   EXTREME (15:8)  -> 65.22%   对应 level 80-100
+# =============================================================================
+loss_level_to_percent() {
+    local level=$1
+    if [ "$level" -le 0 ]; then
+        echo 0
+    elif [ "$level" -le 20 ]; then
+        echo $(( level / 20 ))
+    elif [ "$level" -le 50 ]; then
+        echo $(( 1 + (level - 20) * 5 / 30 ))
+    elif [ "$level" -le 80 ]; then
+        echo $(( 6 + (level - 50) * 29 / 30 ))
+    else
+        echo $(( 35 + (level - 80) * 30 / 20 ))
+    fi
+}

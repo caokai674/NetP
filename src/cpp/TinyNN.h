@@ -11,7 +11,7 @@
  *   │                    三层全连接神经网络（MLP）                         │
  *   │                                                                     │
  *   │   输入层          隐藏层              输出层                         │
- *   │   [6维]           [8维]               [1维]                         │
+ *   │   [7维]           [8维]               [1维]                         │
  *   │                                                                     │
  *   │   ○ ─┐                                                              │
  *   │   ○ ─┼─→ ○ ─┐                                                       │
@@ -19,7 +19,7 @@
  *   │   ○ ─┼─→ ○ ─┤     (0-100%)                                          │
  *   │   ○ ─┼─→...─┘                                                       │
  *   │   ○ ─┘                                                              │
- *   │   W1[6×8]     W2[8×1]                                               │
+ *   │   W1[7×8]     W2[8×1]                                               │
  *   │   b1[8]       b2[1]                                                 │
  *   │   ReLU        Sigmoid                                               │
  *   └─────────────────────────────────────────────────────────────────────┘
@@ -33,11 +33,11 @@
  *
  * 参数统计：
  *
- *   - W1: 6×8 = 48 个权重
+ *   - W1: 7×8 = 56 个权重
  *   - b1: 8 个偏置
  *   - W2: 8×1 = 8 个权重
  *   - b2: 1 个偏置
- *   - 总计: 65 个可训练参数
+ *   - 总计: 73 个可训练参数
  *
  * 许可证: GNU Affero General Public License v3.0 或更高版本
  */
@@ -50,7 +50,7 @@
  * -------------------------------------------------------------------------- */
 
 #include <cmath>         /* 数学函数：std::exp, std::sqrt */
-#include <cstdlib>       /* C 标准库：rand(), RAND_MAX */
+#include <random>        /* 随机数生成：std::mt19937, std::uniform_real_distribution */
 #include <cstring>       /* 内存操作：std::memset */
 #include <iostream>      /* 输入输出：std::cout, std::endl */
 
@@ -112,10 +112,22 @@ public:
         float scale1 = std::sqrt(2.0f / INPUT_DIM);   /* 第一层：sqrt(2/7) ≈ 0.535 */
         float scale2 = std::sqrt(2.0f / HIDDEN_DIM);  /* 第二层：sqrt(2/8) ≈ 0.5 */
 
+        /* 使用 Mersenne Twister 随机数生成器
+         * 
+         * 相比 rand() 的优势：
+         *   1. 线程安全：每个实例拥有独立的随机状态
+         *   2. 高质量：周期长达 2^19937-1，通过所有统计测试
+         *   3. 可重现：使用固定种子可复现训练过程
+         */
+        std::random_device rd;   /* 硬件熵源，用于生成种子 */
+        std::mt19937 gen(rd());  /* Mersenne Twister 引擎 */
+        std::uniform_real_distribution<float> dist1(-scale1, scale1);
+        std::uniform_real_distribution<float> dist2(-scale2, scale2);
+
         /* 初始化第一层权重：从 [-scale1, scale1) 均匀分布采样 */
         for (int i = 0; i < INPUT_DIM; i++) {
             for (int h = 0; h < HIDDEN_DIM; h++) {
-                w1[i][h] = ((float)rand() / RAND_MAX - 0.5f) * 2.0f * scale1;
+                w1[i][h] = dist1(gen);
             }
         }
 
@@ -124,7 +136,7 @@ public:
             b1[h] = 0.0f;  /* 偏置初始化为零是常见做法 */
 
             for (int o = 0; o < OUTPUT_DIM; o++) {
-                w2[h][o] = ((float)rand() / RAND_MAX - 0.5f) * 2.0f * scale2;
+                w2[h][o] = dist2(gen);
             }
         }
 
@@ -263,6 +275,21 @@ public:
         float target_normalized = target / 100.0f;
         float output_delta = output_normalized - target_normalized;
 
+        /*
+         * 步骤 2.5：梯度裁剪
+         *
+         * 在线学习场景下，单个异常样本可能产生极大梯度，导致权重剧变。
+         * 通过限制输出层梯度的幅度，可以有效防止这种情况。
+         *
+         * 裁剪阈值 1.0 的含义：
+         *   output_delta 的理论范围是 [-1, 1]（对应预测 0%/100% vs 真实 100%/0%）
+         *   阈值 1.0 意味着只裁剪超出理论范围的异常值（如数值计算误差）
+         *   实际中正常样本的 output_delta 通常在 [-0.5, 0.5] 范围内
+         */
+        constexpr float GRAD_CLIP_THRESHOLD = 1.0f;
+        if (output_delta > GRAD_CLIP_THRESHOLD) output_delta = GRAD_CLIP_THRESHOLD;
+        if (output_delta < -GRAD_CLIP_THRESHOLD) output_delta = -GRAD_CLIP_THRESHOLD;
+
         /* 步骤 3：反向传播误差到隐藏层 */
         float hidden_delta[HIDDEN_DIM];
         for (int h = 0; h < HIDDEN_DIM; h++) {
@@ -371,20 +398,20 @@ public:
  * TinyNN 设计总结
  *
  * 网络结构：
- *   输入[6] → W1[6×8] → 隐藏[8] → W2[8×1] → 输出[1]
+ *   输入[7] → W1[7×8] → 隐藏[8] → W2[8×1] → 输出[1]
  *              +b1[8]              +b2[1]
  *              ReLU                Sigmoid×100
  *
  * 参数统计：
- *   - W1: 6×8 = 48 个参数
+ *   - W1: 7×8 = 56 个参数
  *   - b1: 8 个参数
  *   - W2: 8×1 = 8 个参数
  *   - b2: 1 个参数
- *   - 总计: 65 个参数
+ *   - 总计: 73 个参数
  *
  * 内存占用：
- *   - 用户态（float32）: 65 × 4 = 260 字节
- *   - 内核态（int16）: 65 × 2 = 130 字节
+ *   - 用户态（float32）: 73 × 4 = 292 字节
+ *   - 内核态（int16）: 73 × 2 = 146 字节
  *
  * 关键设计决策：
  *   1. Xavier 初始化避免梯度消失或爆炸

@@ -312,20 +312,128 @@ stop_all_traffic() {
 }
 
 # =============================================================================
+# 检查端口是否被占用
+#
+# 参数：
+#   $1 - 端口号
+# 返回：0 表示端口可用，1 表示端口被占用
+# =============================================================================
+is_port_available() {
+    local port="$1"
+    
+    # 优先使用 lsof 检查（最准确）
+    if command -v lsof &>/dev/null; then
+        lsof -i ":$port" &>/dev/null && return 1
+        return 0
+    fi
+    
+    # 使用 ss 检查端口占用
+    if command -v ss &>/dev/null; then
+        # ss 输出格式: LISTEN 0 5 0.0.0.0:5201 0.0.0.0:*
+        # 匹配 :5201 或 :::5201 等格式
+        ss -tuln 2>/dev/null | awk '{print $5}' | grep -qE ":$port$" && return 1
+        return 0
+    fi
+    
+    # 使用 netstat 检查
+    if command -v netstat &>/dev/null; then
+        # netstat 输出格式: tcp  0  0 0.0.0.0:5201  0.0.0.0:*  LISTEN
+        netstat -tuln 2>/dev/null | awk '{print $4}' | grep -qE ":$port$" && return 1
+        return 0
+    fi
+    
+    # 最后尝试用 nc 测试连接（不够准确，但总比没有好）
+    if command -v nc &>/dev/null; then
+        # nc -z 成功表示端口可连接（可能被占用），失败表示端口可能可用
+        # 注意：UDP 端口 nc 可能无法准确检测
+        nc -z 127.0.0.1 "$port" 2>/dev/null && return 1
+    fi
+    
+    # 如果所有方法都不可用，假设端口可用（让 iperf3 自己处理错误）
+    return 0
+}
+
+# =============================================================================
+# 查找可用端口
+#
+# 从指定端口开始，递增查找可用端口
+# 参数：
+#   $1 - 起始端口（默认 5201）
+#   $2 - 最大尝试次数（默认 10）
+# 返回：可用端口号，失败返回空
+# =============================================================================
+find_available_port() {
+    local start_port="${1:-5201}"
+    local max_tries="${2:-10}"
+    local port=$start_port
+    local tries=0
+    
+    while [ $tries -lt $max_tries ]; do
+        if is_port_available "$port"; then
+            echo "$port"
+            return 0
+        fi
+        port=$((port + 1))
+        tries=$((tries + 1))
+    done
+    
+    return 1
+}
+
+# =============================================================================
 # 启动 iperf3 服务端（本地测试用）
 #
 # 在本地回环测试时，需要一个服务端接收流量
+# 如果指定端口被占用，会自动尝试其他端口
 # =============================================================================
 start_iperf3_server() {
     local port="${1:-5201}"
+    local original_port=$port
 
-    # 检查是否已运行
-    if pgrep -f "iperf3 -s" &>/dev/null; then
+    # 检查是否已有 iperf3 服务端在运行
+    local existing_pid
+    existing_pid=$(pgrep -f "iperf3 -s.*-p $port" 2>/dev/null | head -n1)
+    if [ -n "$existing_pid" ]; then
+        echo "iperf3 服务端已在运行 (端口 $port, PID: $existing_pid)"
         return 0
     fi
 
-    iperf3 -s -p "$port" -D --logfile "$NETSIM_DIR/iperf3_server.log"
+    # 检查端口是否被占用
+    if ! is_port_available "$port"; then
+        echo -e "${YELLOW}警告: 端口 $port 已被占用，正在查找可用端口...${NC}" >&2
+        
+        local available_port
+        available_port=$(find_available_port "$port" 10)
+        
+        if [ -z "$available_port" ]; then
+            echo -e "${RED}错误: 无法找到可用端口（已尝试 $port-$((port + 9))）${NC}" >&2
+            echo "请手动停止占用端口的进程，或使用其他端口：" >&2
+            echo "  sudo lsof -i :$port  # 查看占用端口的进程" >&2
+            echo "  TRAFFIC_PORT=5202 sudo ./scripts/netsim_causal.sh ...  # 使用其他端口" >&2
+            return 1
+        fi
+        
+        port=$available_port
+        if [ "$port" != "$original_port" ]; then
+            echo -e "${YELLOW}已切换到端口 $port${NC}" >&2
+            # 更新全局变量，以便后续客户端连接使用正确的端口
+            export TRAFFIC_PORT=$port
+        fi
+    fi
+
+    # 启动 iperf3 服务端
+    if ! iperf3 -s -p "$port" -D --logfile "$NETSIM_DIR/iperf3_server.log" 2>/dev/null; then
+        # 等待一下再检查是否启动成功
+        sleep 0.5
+        if ! pgrep -f "iperf3 -s.*-p $port" &>/dev/null; then
+            echo -e "${RED}错误: 无法启动 iperf3 服务端（端口 $port）${NC}" >&2
+            echo "请检查 iperf3 是否已安装：sudo apt install iperf3" >&2
+            return 1
+        fi
+    fi
+    
     echo "iperf3 服务端已启动 (端口 $port)"
+    return 0
 }
 
 # =============================================================================

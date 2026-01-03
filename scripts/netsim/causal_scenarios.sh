@@ -251,4 +251,5 @@ list_causal_scenarios() {
     echo "  oscillation   - 周期性波动（锯齿形RTT）"
     echo "  bandwidth_drop- 带宽下降（路由/链路变化）"
     echo "  incast        - 微突发（数据中心场景）"
+    echo "  markov        - 马尔可夫随机场景（状态机驱动的因果模拟）"
 }

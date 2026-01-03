@@ -111,7 +111,7 @@ init_markov_log() {
         return
     fi
 
-    MARKOV_LOG_FILE="${TMP_DIR}/markov_transitions.log"
+    MARKOV_LOG_FILE="${NETSIM_DIR}/markov_transitions.log"
 
     {
         echo "# ==================================================================="

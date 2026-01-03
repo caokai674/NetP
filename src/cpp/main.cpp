@@ -71,6 +71,7 @@
 #include <mutex>           /* 互斥锁，用于保护共享数据结构 */
 #include <chrono>          /* 高精度计时，用于 RTT 测量 */
 #include <vector>          /* 动态数组容器 */
+#include <memory>          /* 智能指针，提供 std::unique_ptr 自动资源管理 */
 #include <list>            /* 双向链表容器，迭代器在插入时保持稳定 */
 #include <string>          /* 字符串类 */
 #include <iomanip>         /* 格式化输出，提供 setw, setprecision 等 */
@@ -118,7 +119,7 @@ static struct bpf_tc_opts g_tc_opts = {};
 static bool g_tc_hook_created = false;
 
 /* 神经网络实例（延迟初始化，等待随机数种子设置后创建）*/
-static TinyNN* nn_engine = nullptr;
+static std::unique_ptr<TinyNN> nn_engine;
 
 /* BPF Map 文件描述符（-1 表示未初始化）*/
 static int weight_map_fd = -1;        /* 权重 Map，用于同步神经网络权重到内核 */
@@ -146,7 +147,7 @@ static std::atomic<uint64_t> last_retrans_check_ts{0}; /* 上次检查时间戳 
 static std::atomic<uint64_t> gating_miss_count{0};     /* 门控误判计数 */
 
 /* Dashboard 仪表盘实例 */
-static Dashboard* g_dashboard = nullptr;
+static std::unique_ptr<Dashboard> g_dashboard;
 
 /*
  * 自适应门控控制器
@@ -157,7 +158,7 @@ static Dashboard* g_dashboard = nullptr;
  *   - 基于时间聚集度的自适应衰减周期
  *   - 三阶段冷启动策略（静默 → 观察 → 自适应）
  */
-static AdaptiveGating::AdaptiveGatingController* g_adaptive_gating = nullptr;
+static std::unique_ptr<AdaptiveGating::AdaptiveGatingController> g_adaptive_gating;
 
 /* --------------------------------------------------------------------------
  * 探测目标结构
@@ -537,7 +538,7 @@ public:
 };
 
 /* 全局探测管理器实例 */
-static ProbeManager* g_probe = nullptr;
+static std::unique_ptr<ProbeManager> g_probe;
 
 
 /* --------------------------------------------------------------------------
@@ -698,8 +699,14 @@ public:
     size_t positive_size() const { return pos_count; }
 };
 
-/* 全局经验回放缓冲区实例 */
-static ReplayBuffer replay_buffer;
+/*
+ * 经验回放缓冲区（TCP/UDP 分离）
+ *
+ * 分离原因：TCP 使用真实 ACK 反馈作为标签，UDP 使用探测软标签。
+ * 混合存储会导致 TCP 回放时采样到质量较低的 UDP 样本（跨协议污染）。
+ */
+static ReplayBuffer tcp_replay_buffer;
+static ReplayBuffer udp_replay_buffer;
 
 /* --------------------------------------------------------------------------
  * TC 清理函数
@@ -901,9 +908,6 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
     /* 步骤1.5: 安全钳位，防止梯度饱和 */
     robust_normalize(input);
 
-    /* 步骤2: 用户态前向预测 */
-    (void)nn_engine->forward(input);
-
     /* 更新 Dashboard 热身进度 */
     if (g_dashboard) {
         if (warmup_mode) {
@@ -980,8 +984,26 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
                 float original_lr = nn_engine->learning_rate;
                 nn_engine->learning_rate *= total_confidence;
 
-                replay_buffer.add(train_input, target);
+                /* 1. 存入 UDP 专用缓冲区并训练当前样本 */
+                udp_replay_buffer.add(train_input, target);
                 nn_engine->train(train_input, target);
+
+                /* 2. UDP 经验回放（保守参数：batch=2, lr×0.1）
+                 *
+                 * UDP 软标签存在 500ms 探测滞后，回放样本的时效性更差。
+                 * 采用比 TCP 更保守的参数：
+                 *   - 采样数量减半（2 vs 4）
+                 *   - 学习率更低（0.1 vs 0.2）
+                 *   - 总贡献：2 × 0.1 = 0.2 倍当前样本（TCP 为 0.8 倍）
+                 */
+                constexpr size_t UDP_REPLAY_BATCH_SIZE = 2;
+                auto udp_batch = udp_replay_buffer.sample(UDP_REPLAY_BATCH_SIZE);
+                if (!udp_batch.empty()) {
+                    nn_engine->learning_rate = original_lr * 0.1f;
+                    for (const auto& sample : udp_batch) {
+                        nn_engine->train(sample.features, sample.target);
+                    }
+                }
 
                 nn_engine->learning_rate = original_lr;
                 train_count++;
@@ -999,26 +1021,26 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
 
     /* TCP 训练逻辑（使用经验回放）*/
     if (s->flow.proto == 6 && do_train) {
-        /* 1. 存入缓冲区 */
-        replay_buffer.add(input, target);
+        /* 1. 存入 TCP 专用缓冲区 */
+        tcp_replay_buffer.add(input, target);
 
         /* 2. 训练当前样本 */
         nn_engine->train(input, target);
 
         /* 3. 从缓冲区采样历史样本（重要性采样）*/
         constexpr size_t REPLAY_BATCH_SIZE = 4;
-        auto batch = replay_buffer.sample(REPLAY_BATCH_SIZE);
+        auto batch = tcp_replay_buffer.sample(REPLAY_BATCH_SIZE);
 
         /* 4. 训练历史样本（使用较小学习率，保证当前样本主导）*/
         if (!batch.empty()) {
-            float old_lr = nn_engine->learning_rate;
+            float original_lr = nn_engine->learning_rate;
             nn_engine->learning_rate *= 0.2f;  // 4 × 0.2 = 0.8 < 1.0
 
             for (const auto& sample : batch) {
                 nn_engine->train(sample.features, sample.target);
             }
 
-            nn_engine->learning_rate = old_lr;
+            nn_engine->learning_rate = original_lr;
         }
 
         /* 样本计数（非训练步数，用于控制权重同步频率）*/
@@ -1165,21 +1187,39 @@ void budget_manager_loop() {
 
             if (last_ts > 0 && now_ms > last_ts) {
                 uint64_t delta_ms = now_ms - last_ts;
-                uint64_t delta_count = (current_retrans > last_count) ?
-                                       (current_retrans - last_count) : 0;
-                uint64_t rate = (delta_count * 1000) / delta_ms;
 
-                /* Layer 3 熔断判断 */
-                if (rate > RETRANS_RATE_THRESHOLD && !config.clone_disabled) {
-                    config.clone_disabled = 1;
-                    fuse_recover_ts = now_ms + (CLONE_DISABLE_DURATION_S * 1000);
-                    if (g_dashboard) {
-                        g_dashboard->fuse_active = true;
-                        g_dashboard->fuse_triggers++;
+                /*
+                 * 最小时间窗口保护
+                 *
+                 * 线程睡眠 100ms，但实际唤醒间隔可能因系统调度抖动而更短。
+                 * 如果时间窗口过短，重传速率会被放大导致误熔断。
+                 *
+                 * 示例：delta_ms=20ms, delta_count=2 → rate=100，触发误熔断
+                 *
+                 * 设置 80ms 下限，确保至少累积 80% 的预期周期再计算速率。
+                 * 时间窗口不足时跳过速率计算，但仍检查熔断恢复。
+                 */
+                if (delta_ms >= 80) {
+                    uint64_t delta_count = (current_retrans > last_count) ?
+                                           (current_retrans - last_count) : 0;
+                    uint64_t rate = (delta_count * 1000) / delta_ms;
+
+                    /* Layer 3 熔断判断 */
+                    if (rate > RETRANS_RATE_THRESHOLD && !config.clone_disabled) {
+                        config.clone_disabled = 1;
+                        fuse_recover_ts = now_ms + (CLONE_DISABLE_DURATION_S * 1000);
+                        if (g_dashboard) {
+                            g_dashboard->fuse_active = true;
+                            g_dashboard->fuse_triggers++;
+                        }
                     }
+
+                    /* 更新检查点（仅在有效计算后更新）*/
+                    last_retrans_check_ts.store(now_ms);
+                    global_retrans_count.store(current_retrans);
                 }
 
-                /* 检查熔断恢复 */
+                /* 检查熔断恢复（无论时间窗口是否有效都要检查）*/
                 if (config.clone_disabled && fuse_recover_ts > 0 && now_ms >= fuse_recover_ts) {
                     config.clone_disabled = 0;
                     fuse_recover_ts = 0;
@@ -1188,9 +1228,6 @@ void budget_manager_loop() {
                     }
                 }
             }
-
-            last_retrans_check_ts.store(now_ms);
-            global_retrans_count.store(current_retrans);
         }
 
         /* 重置 Per-CPU 克隆配额 */
@@ -1217,7 +1254,7 @@ int main(int argc, char *argv[]) {
 
     /* 阶段1: 初始化 */
     srand(static_cast<unsigned int>(time(nullptr)));
-    nn_engine = new TinyNN(0.01f);
+    nn_engine = std::make_unique<TinyNN>(0.01f);
 
     const char *ifname = "eth0";
     if (argc > 1) {
@@ -1402,25 +1439,25 @@ int main(int argc, char *argv[]) {
     signal(SIGFPE, fatal_sig_handler);
 
     /* 启动侧信道探测线程 */
-    g_probe = new ProbeManager();
-    std::thread probe_thread(&ProbeManager::loop, g_probe);
+    g_probe = std::make_unique<ProbeManager>();
+    std::thread probe_thread(&ProbeManager::loop, g_probe.get());
     Dashboard::print_init_step("Probe engine started");
 
     /* 启动三层防线配额管理线程 */
     std::thread budget_thread(budget_manager_loop);
     Dashboard::print_init_step("Budget manager started");
 
-    /* 创建并启动 Dashboard */
-    g_dashboard = new Dashboard(ifname, stats_map_fd);
-    g_dashboard->warmup_mode = true;
-    g_dashboard->start();
-
     /* 创建自适应门控控制器 */
     uint64_t init_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    g_adaptive_gating = new AdaptiveGating::AdaptiveGatingController();
+    g_adaptive_gating = std::make_unique<AdaptiveGating::AdaptiveGatingController>();
     g_adaptive_gating->init(init_ns);
     Dashboard::print_init_step("Adaptive gating controller initialized");
+
+    /* 创建并启动 Dashboard（在所有初始化消息之后）*/
+    g_dashboard = std::make_unique<Dashboard>(ifname, stats_map_fd);
+    g_dashboard->warmup_mode = true;
+    g_dashboard->start();
 
     /* 阶段8: 主事件循环 */
     uint64_t last_adaptive_update_ns = 0;
@@ -1473,13 +1510,6 @@ int main(int argc, char *argv[]) {
     /* 阶段9: 清理和退出 */
     if (g_dashboard) {
         g_dashboard->stop();
-        delete g_dashboard;
-        g_dashboard = nullptr;
-    }
-
-    if (g_adaptive_gating) {
-        delete g_adaptive_gating;
-        g_adaptive_gating = nullptr;
     }
 
     std::cout << "\n\nShutting down..." << std::endl;
@@ -1487,8 +1517,6 @@ int main(int argc, char *argv[]) {
     if (g_probe) {
         g_probe->stop();
         probe_thread.join();
-        delete g_probe;
-        g_probe = nullptr;
     }
 
     budget_thread.join();
@@ -1496,7 +1524,8 @@ int main(int argc, char *argv[]) {
     cleanup_tc();
     ring_buffer__free(rb);
     bpf_object__close(obj);
-    delete nn_engine;
+
+    /* unique_ptr 会自动释放资源，无需手动 delete */
 
     std::cout << "NetPredictor V-Max stopped. Total training samples: "
               << train_count << std::endl;

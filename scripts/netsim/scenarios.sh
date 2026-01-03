@@ -298,19 +298,8 @@ apply_network_config() {
 
     # 执行
     eval "$cmd" 2>/dev/null || {
-        # Fallback: 简单模式（与 GE 稳态丢包率对齐）
-        local fallback_loss=0
-        if [ "$loss_level" -gt 0 ]; then
-            if [ "$loss_level" -le 20 ]; then
-                fallback_loss=$((loss_level / 20))
-            elif [ "$loss_level" -le 50 ]; then
-                fallback_loss=$(( 1 + (loss_level - 20) * 5 / 30 ))
-            elif [ "$loss_level" -le 80 ]; then
-                fallback_loss=$(( 6 + (loss_level - 50) * 29 / 30 ))
-            else
-                fallback_loss=$(( 35 + (loss_level - 80) * 30 / 20 ))
-            fi
-        fi
+        # Fallback: 简单模式（使用统一函数）
+        local fallback_loss=$(loss_level_to_percent "$loss_level")
         tc qdisc add dev "$iface" root netem \
             delay ${total_delay}ms ${jitter}ms \
             loss ${fallback_loss}% 2>/dev/null || true

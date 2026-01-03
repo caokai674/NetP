@@ -249,20 +249,20 @@ get_queue_stats() {
     local drops=0
     local overlimits=0
 
-    # 提取 backlog
+    # 提取 backlog（使用 sed 替代 grep -oP 以兼容 Alpine/BSD）
     if echo "$stats" | grep -q "backlog"; then
-        backlog_bytes=$(echo "$stats" | grep -oP 'backlog \K\d+(?=b)' | head -1)
-        backlog_packets=$(echo "$stats" | grep -oP 'backlog \d+b \K\d+(?=p)' | head -1)
+        backlog_bytes=$(echo "$stats" | sed -n 's/.*backlog \([0-9]*\)b.*/\1/p' | head -1)
+        backlog_packets=$(echo "$stats" | sed -n 's/.*backlog [0-9]*b \([0-9]*\)p.*/\1/p' | head -1)
     fi
 
     # 提取 dropped
     if echo "$stats" | grep -q "dropped"; then
-        drops=$(echo "$stats" | grep -oP 'dropped \K\d+' | head -1)
+        drops=$(echo "$stats" | sed -n 's/.*dropped \([0-9]*\).*/\1/p' | head -1)
     fi
 
     # 提取 overlimits
     if echo "$stats" | grep -q "overlimits"; then
-        overlimits=$(echo "$stats" | grep -oP 'overlimits \K\d+' | head -1)
+        overlimits=$(echo "$stats" | sed -n 's/.*overlimits \([0-9]*\).*/\1/p' | head -1)
     fi
 
     echo "${backlog_bytes:-0}:${backlog_packets:-0}:${drops:-0}:${overlimits:-0}"

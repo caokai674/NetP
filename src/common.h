@@ -307,27 +307,6 @@ struct report_ctx {
     unsigned long long report_reset_ts;   /* 上次重置计数器的时间戳（纳秒）*/
 };
 
-/* 向后兼容结构体（已废弃，仅用于过渡期）*/
-struct global_ctx {
-    unsigned int congestion_level;
-    unsigned int probe_rtt_us;
-    unsigned int baseline_rtt_us;
-    unsigned long long last_update;
-    unsigned char probe_tier;
-    unsigned char clone_disabled;
-    unsigned char pad[2];
-    unsigned long long clone_budget;
-    unsigned long long budget_reset_ts;
-    unsigned long long ecn_trigger_ts;
-    unsigned int retrans_rate;
-    unsigned int tcp_rtt_us;
-    unsigned int icmp_rtt_us;
-    unsigned char confidence_pct;
-    unsigned char pad2[3];
-    unsigned int report_count;
-    unsigned long long report_reset_ts;
-};
-
 /* 探测配置参数 */
 #define PROBE_INTERVAL_MS      500   /* 探测间隔（毫秒）*/
 #define PROBE_TIMEOUT_MS       500   /* 探测超时（毫秒）*/
@@ -349,13 +328,6 @@ struct global_ctx {
 
 /* 最大克隆概率（百分比）*/
 #define CTRL_MAX_CLONE_PROB    80
-
-/* 控制状态结构（已废弃，smooth_risk 已移至 flow_ctx）*/
-struct control_state {
-    int smooth_risk;
-    int last_clone_prob;
-    unsigned long long last_update;
-};
 
 /* --------------------------------------------------------------------------
  * 第十部分：弹性归一化参数

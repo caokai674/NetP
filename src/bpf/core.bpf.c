@@ -288,20 +288,6 @@ struct {
 } report_map SEC(".maps");
 
 /*
- * Map 9: 全局上下文表（已废弃，保留用于向后兼容）
- *
- * 这是早期版本使用的单一全局状态 Map。由于存在多线程竞态问题，
- * 已被拆分为 probe_map、budget_config_map、budget_status_map 和 report_map。
- * 新代码不应使用此 Map。
- */
-struct {
-    __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 1);
-    __type(key, u32);
-    __type(value, struct global_ctx);
-} global_map SEC(".maps");
-
-/*
  * Map 10: Per-CPU 克隆配额表
  *
  * 为每个 CPU 核心维护独立的克隆配额，避免跨核缓存行竞争（False Sharing）。
@@ -338,8 +324,30 @@ struct {
  *   - 中流量（500ms）： shift=8,  α=1/256,  ~250 包收敛,  ~2 分钟
  *   - 低流量（≥1s）：   shift=6,  α=1/64,   ~64 包收敛,   ~1 分钟
  */
-static const __u8 ultra_slow_shift[16] = {
+/*
+ * 超慢线 EMA 时间加权衰减表
+ * 使用显式 section 避免编译器将其优化到 .rodata.cst16
+ */
+static const __u8 ultra_slow_shift[16] __attribute__((section(".rodata.ema"))) = {
     10, 10, 9, 9, 8, 8, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6
+};
+
+/*
+ * Sigmoid 查找表（65 个采样点）
+ * 使用单独的 section 避免 Clang 14 的 BTF 偏移量 bug
+ * 当多个静态数组共存于同一 .rodata section 时，
+ * 编译器可能生成错误的 BTF 偏移量信息（都为 0）
+ */
+static const __u8 sigmoid_lut[65] __attribute__((section(".rodata.sigmoid"))) = {
+      0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   1,   1,   1,   1,   1,
+      2,   2,   3,   4,   5,   6,   8,  10,
+     12,  15,  18,  22,  27,  32,  38,  44,
+     50,  56,  62,  68,  73,  78,  82,  85,
+     88,  90,  92,  94,  95,  96,  97,  98,
+     98,  99,  99,  99,  99,  99, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100,
+    100
 };
 
 /* --------------------------------------------------------------------------
@@ -369,19 +377,6 @@ static const __u8 ultra_slow_shift[16] = {
  *   - 最大插值误差：< 0.5%
  */
 static __always_inline int sigmoid_approx(int x) {
-    /* 预计算的 Sigmoid 查找表（65 个采样点）*/
-    static const __u8 sigmoid_lut[65] = {
-          0,   0,   0,   0,   0,   0,   0,   0,
-          0,   0,   0,   1,   1,   1,   1,   1,
-          2,   2,   3,   4,   5,   6,   8,  10,
-         12,  15,  18,  22,  27,  32,  38,  44,
-         50,  56,  62,  68,  73,  78,  82,  85,
-         88,  90,  92,  94,  95,  96,  97,  98,
-         98,  99,  99,  99,  99,  99, 100, 100,
-        100, 100, 100, 100, 100, 100, 100, 100,
-        100
-    };
-
     /* 饱和区域快速返回：超出有效范围直接返回边界值 */
     if (x <= -2048) return 0;
     if (x >= 2048) return 100;
@@ -594,17 +589,31 @@ static long hidden_layer_cb(u32 h, void *ctx) {
 
     if (h >= HIDDEN_DIM) return 1;
 
-    /* 使用 s64 累加器防止溢出 */
-    s64 sum = (s64)nn->w->b1[h];
+    /*
+     * 定点数精度优化：先累加后右移
+     *
+     * 原方案每次乘法后立即右移，会累积截断误差（最坏 ±7 LSB）。
+     * 优化后先累加所有乘积，最后统一右移，误差降至 ±1 LSB。
+     *
+     * 溢出分析：
+     *   输入范围：[-32768, 32767]（int16）
+     *   权重范围：[-32768, 32767]（int16）
+     *   单次乘积最大：32768² ≈ 1.07×10⁹
+     *   7 次累加最大：7.5×10⁹ < 2⁶³，s64 完全安全
+     */
+    s64 sum_raw = 0;
 
     /* 手动展开 7 维输入的内积计算 */
-    sum += ((s64)nn->input[0] * nn->w->w1[0][h]) >> 8;  /* 相对位置 */
-    sum += ((s64)nn->input[1] * nn->w->w1[1][h]) >> 8;  /* 速度 */
-    sum += ((s64)nn->input[2] * nn->w->w1[2][h]) >> 8;  /* 加速度 */
-    sum += ((s64)nn->input[3] * nn->w->w1[3][h]) >> 8;  /* 管道容量 */
-    sum += ((s64)nn->input[4] * nn->w->w1[4][h]) >> 8;  /* 基线漂移 */
-    sum += ((s64)nn->input[5] * nn->w->w1[5][h]) >> 8;  /* 排队深度 */
-    sum += ((s64)nn->input[6] * nn->w->w1[6][h]) >> 8;  /* 震荡指数 */
+    sum_raw += (s64)nn->input[0] * nn->w->w1[0][h];  /* 相对位置 */
+    sum_raw += (s64)nn->input[1] * nn->w->w1[1][h];  /* 速度 */
+    sum_raw += (s64)nn->input[2] * nn->w->w1[2][h];  /* 加速度 */
+    sum_raw += (s64)nn->input[3] * nn->w->w1[3][h];  /* 管道容量 */
+    sum_raw += (s64)nn->input[4] * nn->w->w1[4][h];  /* 基线漂移 */
+    sum_raw += (s64)nn->input[5] * nn->w->w1[5][h];  /* 排队深度 */
+    sum_raw += (s64)nn->input[6] * nn->w->w1[6][h];  /* 震荡指数 */
+
+    /* 统一右移后加偏置（偏置已经是定标后的值，无需右移）*/
+    s64 sum = (sum_raw >> 8) + (s64)nn->w->b1[h];
 
     /* ReLU 激活：负值置零，正值钳位防止极端情况 */
     if (sum < 0) sum = 0;
@@ -628,9 +637,13 @@ static long output_layer_cb(u32 h, void *ctx) {
 
     if (h >= HIDDEN_DIM) return 1;
 
-    /* 使用 s64 避免乘法溢出 */
-    s64 term = ((s64)nn->hidden[h] * nn->w->w2[h][0]) >> 8;
-    nn->linear_out += term;
+    /*
+     * 定点数精度优化：只累加原始乘积，不右移
+     *
+     * 右移操作延迟到 run_neural_inference 中统一执行，
+     * 减少累积截断误差（从 ±8 LSB 降至 ±1 LSB）。
+     */
+    nn->linear_out += (s64)nn->hidden[h] * nn->w->w2[h][0];
     return 0;
 }
 
@@ -648,7 +661,7 @@ static __attribute__((noinline))
 int run_neural_inference(int *input, struct model_weights *w) {
     struct nn_loop_ctx ctx = {
         .w = w,
-        .linear_out = w->b2[0]  /* 初始化为输出层偏置 */
+        .linear_out = 0  /* 初始化为零，偏置在右移后添加 */
     };
 
     /* 复制输入特征（7维）*/
@@ -666,11 +679,18 @@ int run_neural_inference(int *input, struct model_weights *w) {
     /* 计算隐藏层 */
     bpf_loop(HIDDEN_DIM, hidden_layer_cb, &ctx, 0);
 
-    /* 计算输出层 */
+    /* 计算输出层（累加原始乘积）*/
     bpf_loop(HIDDEN_DIM, output_layer_cb, &ctx, 0);
 
+    /*
+     * 定点数精度优化：统一右移后加偏置
+     *
+     * output_layer_cb 累加的是原始乘积，这里统一右移 8 位。
+     * 偏置 b2[0] 已是定标后的值，直接相加即可。
+     */
+    s64 out = (ctx.linear_out >> 8) + (s64)w->b2[0];
+
     /* 钳位到 Sigmoid 有效范围 */
-    s64 out = ctx.linear_out;
     if (out > 2048) out = 2048;
     if (out < -2048) out = -2048;
 
@@ -844,8 +864,7 @@ int net_predictor(struct __sk_buff *skb) {
      *   - 训练时使用 TCP 探测结果作为"软标签"
      */
     int raw_f1 = 0;         /* 特征1：延迟/间隔 */
-    int raw_f2 = 0;         /* 特征2：负载/大小 */
-    int raw_pacing = 0;     /* 特征5：Pacing Rate（带宽容量）*/
+    int raw_pacing = 0;     /* 特征3：Pacing Rate（带宽容量）*/
     int ground_truth = -1;  /* 真实标签：1=丢包, 0=正常, -1=未知 */
 
     if (is_tcp) {
@@ -868,7 +887,6 @@ int net_predictor(struct __sk_buff *skb) {
 
         /* 提取物理特征 */
         raw_f1 = btsk->srtt_us >> 3;  /* 平滑往返时延（微秒）*/
-        raw_f2 = btsk->snd_cwnd;      /* 拥塞窗口大小 */
 
         /* 估算 Pacing Rate（物理带宽容量）*/
         u64 pacing_rate_bps = (u64)btsk->rate_delivered * btsk->mss_cache;
@@ -897,7 +915,6 @@ int net_predictor(struct __sk_buff *skb) {
         if (delta_ns == 0) delta_ns = 1;
 
         raw_f1 = (int)(delta_ns / 1000);  /* 包到达间隔（微秒）*/
-        raw_f2 = (int)skb->len;           /* 包大小 */
         raw_pacing = 0;                   /* UDP 无 Pacing Rate */
         ground_truth = -1;                /* UDP 无法直接感知丢包 */
     }
@@ -1327,11 +1344,20 @@ int net_predictor(struct __sk_buff *skb) {
      * 后续访问包头必须使用 bpf_skb_load_bytes 重新读取。
      */
 
-    /* 动态 DSCP 提权：根据激活度分级提升包优先级 */
+    /*
+     * 动态 DSCP 提权：根据激活度分级提升包优先级
+     *
+     * DSCP 映射策略：
+     *   activation 1-50:  EF (0xB8/46) - 加速转发，适用于实时流量
+     *   activation 51-80: CS7 (0xE0/56) - 网络控制级，最高优先级
+     *   activation >80:   回退 EF - 避免 CS7 被边界路由器识别为可疑流量丢弃
+     *
+     * 注意：update_dscp_safe 函数会保留原始 ECN 位，不会污染 ECN 标记
+     */
     __u8 dscp = 0;
     if (activation > 0)  dscp = 0xB8;  /* EF (Expedited Forwarding) */
-    if (activation > 50) dscp = 0xE0;  /* CS7 (Critical) */
-    if (activation > 80) dscp = 0xB8;  /* 保持 EF，避免污染 ECN */
+    if (activation > 50) dscp = 0xE0;  /* CS7 (Network Control) */
+    if (activation > 80) dscp = 0xB8;  /* 回退 EF：CS7 可能被边界路由器过滤 */
 
     if (dscp != 0) {
         if (update_dscp_safe(skb, dscp) == 0) {
@@ -1363,14 +1389,39 @@ int net_predictor(struct __sk_buff *skb) {
                     capacity = (u64)btsk_clone->rate_delivered * btsk_clone->mss_cache;
                 }
 
-                /* 计算弹性目标速率 */
+                /* ─────────────────────────────────────────────────────────────────
+                 * 预测性 ECN（Predictive ECN）
+                 * ─────────────────────────────────────────────────────────────────
+                 *
+                 * 传统 ECN 是被动响应机制：路由器队列快满时才标记 CE（拥塞经历）
+                 * 本系统创新性地实现了主动预测式 ECN：根据 AI 预测的丢包风险提前标记
+                 *
+                 * 核心公式推导：
+                 *   target_rate = capacity × (100 + OVERDRAFT_FACTOR) / (100 + clone_prob)
+                 *               = capacity × 130 / (100 + clone_prob)
+                 *
+                 * 数学分析：
+                 *   - clone_prob = 0  时：target_rate = 1.30 × capacity（无风险）
+                 *   - clone_prob = 30 时：target_rate = 1.00 × capacity（临界点）
+                 *   - clone_prob > 30 时：target_rate < capacity（触发 ECN）
+                 *
+                 * 设计原理：
+                 *   clone_prob 是神经网络输出的丢包概率预测值（0-100）
+                 *   OVERDRAFT_FACTOR = 30 表示系统允许 30% 的弹性余量
+                 *   当预测丢包概率超过这个余量时，说明网络即将拥塞
+                 *   此时主动发送 ECN CE 标记，让 TCP 发送方提前降速
+                 *   这比等待实际丢包发生后再响应要快数十毫秒
+                 *
+                 * activation > 50 的作用：
+                 *   确保神经网络有足够的置信度（激活值超过 50%）才触发 ECN
+                 *   避免在冷启动或低置信度情况下误触发
+                 */
                 u64 target_rate = 0;
                 if (capacity > 0) {
                     u64 numerator = capacity * (100 + OVERDRAFT_FACTOR);
                     u32 denominator = 100 + clone_prob;
                     target_rate = numerator / denominator;
 
-                    /* 超出弹性余量时发送 ECN 信号 */
                     if (target_rate < capacity && activation > 50) {
                         if (bpf_skb_ecn_set_ce(skb) == 1) {
                             trigger_ecn_with_timestamp();
@@ -1459,14 +1510,23 @@ data_report:
             struct train_sample *e = NULL;
             int can_submit = 0;
 
-            /* 高优先级通道：丢包样本专用 */
+            /*
+             * 高优先级通道：丢包样本专用
+             *
+             * 容错设计说明：
+             *   条件 `!r_ctx ||` 表示当 report_map 查找失败时仍允许提交样本。
+             *   这是故意的设计选择：优先保证数据流不中断，而非严格限流。
+             *
+             *   风险：极端情况下（Map 损坏）可能导致无限制上报
+             *   兜底：Ring Buffer 自身的背压机制会在满时丢弃新样本
+             */
             if (is_high_priority) {
                 if (!r_ctx || r_ctx->high_count < HIGH_PRIORITY_QUOTA) {
                     e = bpf_ringbuf_reserve(&rb_high, sizeof(*e), 0);
                     if (e) can_submit = 1;
                 }
             }
-            /* 低优先级通道：其他样本 */
+            /* 低优先级通道：其他样本（同样的容错逻辑）*/
             else {
                 if (!r_ctx || r_ctx->low_count < LOW_PRIORITY_QUOTA) {
                     e = bpf_ringbuf_reserve(&rb_low, sizeof(*e), 0);
