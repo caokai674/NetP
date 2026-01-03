@@ -65,32 +65,33 @@ init_causal_markov_engine() {
     fi
 
     CAUSAL_MARKOV_INTENSITY=$intensity
-    CAUSAL_MARKOV_CURRENT_STATE="NORMAL"
-    CAUSAL_MARKOV_PREV_STATE="NORMAL"
+    # 从 BUILDING 状态开始，让系统更快进入压力模式
+    CAUSAL_MARKOV_CURRENT_STATE="BUILDING"
+    CAUSAL_MARKOV_PREV_STATE="BUILDING"
     CAUSAL_MARKOV_STATE_START_MS=$(($(date +%s%N) / 1000000))
     CAUSAL_DURATION_OU=0
     CAUSAL_LOAD_OU=0
-    CAUSAL_BASE_LOAD=40
-    CAUSAL_CURRENT_LOAD=40
+    CAUSAL_BASE_LOAD=95
+    CAUSAL_CURRENT_LOAD=95
     CAUSAL_MARKOV_TRANSITION_COUNT=0
 
     # 初始化状态计数
     for state in "${CAUSAL_MARKOV_STATE_LIST[@]}"; do
         CAUSAL_MARKOV_STATE_COUNT[$state]=0
     done
-    CAUSAL_MARKOV_STATE_COUNT[NORMAL]=1
+    CAUSAL_MARKOV_STATE_COUNT[BUILDING]=1
 
     # 生成初始状态持续时间
-    CAUSAL_MARKOV_STATE_DURATION_MS=$(generate_causal_state_duration "NORMAL")
+    CAUSAL_MARKOV_STATE_DURATION_MS=$(generate_causal_state_duration "BUILDING")
 
     # 初始化日志
     init_causal_markov_log
 
     # 设置初始负载
-    apply_causal_state_params "NORMAL"
+    apply_causal_state_params "BUILDING"
 
     # 记录初始状态
-    log_causal_transition "START" "NORMAL" "$CAUSAL_MARKOV_STATE_DURATION_MS" "init"
+    log_causal_transition "START" "BUILDING" "$CAUSAL_MARKOV_STATE_DURATION_MS" "init"
 }
 
 # =============================================================================

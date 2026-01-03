@@ -72,16 +72,18 @@ declare -gA CAUSAL_MARKOV_STATE_SEVERITY=(
 #   load_percent = 发送速率 / 瓶颈带宽 * 100
 #   当 load_percent > 100 时，队列开始堆积
 #
+# 注意：提高了各状态的负载值，确保更频繁地触发拥塞
+#
 declare -gA CAUSAL_MARKOV_STATE_PARAMS=(
     #               load_base:load_range:bw_factor
-    [NORMAL]="40:15:100"           # 40% ±15%，带宽正常
-    [BUILDING]="85:10:100"         # 85% ±10%，接近饱和
-    [RECOVERING]="70:15:100"       # 70% ±15%，恢复中
-    [BANDWIDTH_DROP]="90:10:50"    # 90% ±10%，但带宽减半（等效 180%）
-    [CONGESTED]="120:15:100"       # 120% ±15%，持续过载
-    [BURST]="250:50:100"           # 250% ±50%，突发冲击
-    [INCAST]="400:100:100"         # 400% ±100%，微突发
-    [SEVERE]="180:30:100"          # 180% ±30%，严重过载
+    [NORMAL]="75:20:100"           # 75% ±20%，基础负载较高
+    [BUILDING]="105:15:100"        # 105% ±15%，已经开始积压
+    [RECOVERING]="85:15:100"       # 85% ±15%，恢复中但仍有压力
+    [BANDWIDTH_DROP]="100:15:40"   # 100% ±15%，带宽降至40%（等效 250%）
+    [CONGESTED]="145:20:100"       # 145% ±20%，明显过载
+    [BURST]="320:80:100"           # 320% ±80%，强力突发冲击
+    [INCAST]="500:150:100"         # 500% ±150%，严重微突发
+    [SEVERE]="220:40:100"          # 220% ±40%，严重过载
 )
 
 # =============================================================================
@@ -103,18 +105,17 @@ declare -gA CAUSAL_MARKOV_STATE_DESC=(
 # =============================================================================
 # 格式: "mu:sigma:min:max" (单位：毫秒)
 #
-# 因果模拟的持续时间通常比效果模拟更长，
-# 因为需要让队列有足够时间堆积/排空
+# 调整：缩短正常态，延长拥塞态，让系统更多时间处于压力状态
 #
 declare -gA CAUSAL_MARKOV_STATE_DURATION=(
-    [NORMAL]="6000:2000:3000:15000"         # 正常态持续较长
-    [BUILDING]="4000:1500:2000:10000"       # 积压期是预警窗口
-    [RECOVERING]="5000:2000:2000:12000"     # 恢复需要时间
-    [BANDWIDTH_DROP]="8000:3000:4000:15000" # 带宽下降通常持续较长
-    [CONGESTED]="5000:2000:2000:12000"      # 拥塞态
-    [BURST]="2000:1000:500:5000"            # 突发是短暂的
-    [INCAST]="1000:500:300:3000"            # 微突发非常短
-    [SEVERE]="3000:1500:1000:8000"          # 严重态不会持续太久
+    [NORMAL]="3000:1500:1500:6000"          # 缩短正常态，快速进入压力
+    [BUILDING]="5000:2000:2500:12000"       # 积压期延长，给 AI 更多预警时间
+    [RECOVERING]="4000:1500:2000:8000"      # 恢复不那么容易
+    [BANDWIDTH_DROP]="10000:4000:5000:20000" # 带宽下降持续更长
+    [CONGESTED]="8000:3000:4000:18000"      # 延长拥塞态
+    [BURST]="3000:1500:1000:7000"           # 突发延长
+    [INCAST]="2000:1000:500:5000"           # 微突发延长
+    [SEVERE]="6000:2500:3000:15000"         # 严重态延长
 )
 
 # =============================================================================
@@ -123,82 +124,84 @@ declare -gA CAUSAL_MARKOV_STATE_DURATION=(
 # 格式: TRANSITION[FROM:TO]=probability (千分比，0-1000)
 #
 # 因果模拟的转移概率设计原则：
-#   1. 负载变化是渐进的（不能从 40% 直接跳到 200%）
-#   2. 突发事件可以随时发生（BURST/INCAST 从低级状态触发）
+#   1. 负载变化是渐进的（不能从正常直接跳到严重）
+#   2. 突发事件可以随时发生
 #   3. 恢复需要经过 RECOVERING 状态
 #   4. BANDWIDTH_DROP 是独立事件（链路/路由变化）
 #
+# 调整：增加拥塞状态概率，减少正常态停留时间
+#
 declare -gA CAUSAL_MARKOV_TRANSITION=(
     # -------------------------------------------------------------------------
-    # 从 NORMAL 状态出发
+    # 从 NORMAL 状态出发（降低停留概率，加快恶化）
     # -------------------------------------------------------------------------
-    [NORMAL:NORMAL]=600               # 大概率保持正常
-    [NORMAL:BUILDING]=220             # 负载开始增加
-    [NORMAL:BURST]=80                 # 小概率突发
-    [NORMAL:BANDWIDTH_DROP]=50        # 小概率带宽下降
-    [NORMAL:INCAST]=50                # 小概率微突发
+    [NORMAL:NORMAL]=300               # 降低保持正常的概率
+    [NORMAL:BUILDING]=380             # 大概率进入积压
+    [NORMAL:BURST]=150                # 提高突发概率
+    [NORMAL:BANDWIDTH_DROP]=100       # 提高带宽下降概率
+    [NORMAL:INCAST]=70                # 微突发
 
     # -------------------------------------------------------------------------
-    # 从 BUILDING 状态出发
+    # 从 BUILDING 状态出发（积压更容易恶化）
     # -------------------------------------------------------------------------
-    [BUILDING:NORMAL]=150             # 负载下降，恢复正常
-    [BUILDING:BUILDING]=300           # 保持积压状态
-    [BUILDING:CONGESTED]=280          # 恶化为拥塞
-    [BUILDING:BURST]=120              # 遭遇突发
-    [BUILDING:BANDWIDTH_DROP]=80      # 带宽下降
+    [BUILDING:NORMAL]=80              # 降低恢复概率
+    [BUILDING:BUILDING]=250           # 保持积压状态
+    [BUILDING:CONGESTED]=350          # 提高恶化概率
+    [BUILDING:BURST]=150              # 遭遇突发
+    [BUILDING:BANDWIDTH_DROP]=100     # 带宽下降
     [BUILDING:INCAST]=70              # 微突发
 
     # -------------------------------------------------------------------------
-    # 从 CONGESTED 状态出发
+    # 从 CONGESTED 状态出发（拥塞更持久）
     # -------------------------------------------------------------------------
-    [CONGESTED:BUILDING]=120          # 负载减少，缓解
-    [CONGESTED:CONGESTED]=350         # 保持拥塞
-    [CONGESTED:SEVERE]=230            # 恶化为严重
-    [CONGESTED:RECOVERING]=200        # 开始恢复
-    [CONGESTED:BURST]=50              # 拥塞期间遭遇突发（雪上加霜）
+    [CONGESTED:BUILDING]=80           # 降低缓解概率
+    [CONGESTED:CONGESTED]=400         # 提高保持拥塞概率
+    [CONGESTED:SEVERE]=280            # 提高恶化为严重概率
+    [CONGESTED:RECOVERING]=140        # 降低恢复概率
+    [CONGESTED:BURST]=50              # 拥塞期间遭遇突发
     [CONGESTED:INCAST]=50             # 拥塞期间遭遇微突发
 
     # -------------------------------------------------------------------------
-    # 从 SEVERE 状态出发
+    # 从 SEVERE 状态出发（严重状态更持久）
     # -------------------------------------------------------------------------
-    [SEVERE:CONGESTED]=200            # 缓解为拥塞
-    [SEVERE:SEVERE]=400               # 保持严重
-    [SEVERE:RECOVERING]=350           # 开始恢复
-    [SEVERE:BANDWIDTH_DROP]=50        # 严重拥塞时带宽下降（路由抖动）
+    [SEVERE:CONGESTED]=150            # 降低缓解概率
+    [SEVERE:SEVERE]=500               # 提高保持严重概率
+    [SEVERE:RECOVERING]=280           # 降低恢复概率
+    [SEVERE:BANDWIDTH_DROP]=70        # 严重拥塞时带宽下降
 
     # -------------------------------------------------------------------------
-    # 从 RECOVERING 状态出发
+    # 从 RECOVERING 状态出发（恢复更难）
     # -------------------------------------------------------------------------
-    [RECOVERING:NORMAL]=400           # 完全恢复
-    [RECOVERING:BUILDING]=150         # 恢复不完全
-    [RECOVERING:RECOVERING]=250       # 继续恢复中
-    [RECOVERING:CONGESTED]=100        # 恢复失败
-    [RECOVERING:BURST]=50             # 恢复期间遭遇突发
+    [RECOVERING:NORMAL]=200           # 降低完全恢复概率
+    [RECOVERING:BUILDING]=300         # 提高恢复不完全概率
+    [RECOVERING:RECOVERING]=200       # 继续恢复中
+    [RECOVERING:CONGESTED]=180        # 提高恢复失败概率
+    [RECOVERING:BURST]=70             # 恢复期间遭遇突发
     [RECOVERING:INCAST]=50            # 恢复期间遭遇微突发
 
     # -------------------------------------------------------------------------
-    # 从 BURST 状态出发
+    # 从 BURST 状态出发（突发后果更严重）
     # -------------------------------------------------------------------------
-    [BURST:CONGESTED]=350             # 突发导致拥塞
-    [BURST:SEVERE]=300                # 突发导致严重拥塞
-    [BURST:RECOVERING]=250            # 突发结束，快速恢复
-    [BURST:BURST]=100                 # 连续突发
+    [BURST:CONGESTED]=300             # 突发导致拥塞
+    [BURST:SEVERE]=400                # 提高突发导致严重拥塞概率
+    [BURST:RECOVERING]=150            # 降低快速恢复概率
+    [BURST:BURST]=150                 # 提高连续突发概率
 
     # -------------------------------------------------------------------------
-    # 从 INCAST 状态出发
+    # 从 INCAST 状态出发（微突发后果更严重）
     # -------------------------------------------------------------------------
-    [INCAST:CONGESTED]=300            # 微突发导致拥塞
-    [INCAST:SEVERE]=350               # 微突发导致严重拥塞
-    [INCAST:RECOVERING]=200           # 微突发结束
-    [INCAST:INCAST]=150               # 连续微突发
+    [INCAST:CONGESTED]=250            # 微突发导致拥塞
+    [INCAST:SEVERE]=450               # 提高微突发导致严重概率
+    [INCAST:RECOVERING]=100           # 降低恢复概率
+    [INCAST:INCAST]=200               # 提高连续微突发概率
 
     # -------------------------------------------------------------------------
-    # 从 BANDWIDTH_DROP 状态出发
+    # 从 BANDWIDTH_DROP 状态出发（带宽下降更持久）
     # -------------------------------------------------------------------------
-    [BANDWIDTH_DROP:NORMAL]=200       # 带宽恢复
-    [BANDWIDTH_DROP:BUILDING]=250     # 带宽恢复但有积压
-    [BANDWIDTH_DROP:BANDWIDTH_DROP]=350  # 带宽持续低迷
-    [BANDWIDTH_DROP:CONGESTED]=200    # 恶化为拥塞
+    [BANDWIDTH_DROP:NORMAL]=100       # 降低恢复概率
+    [BANDWIDTH_DROP:BUILDING]=200     # 带宽恢复但有积压
+    [BANDWIDTH_DROP:BANDWIDTH_DROP]=450  # 提高持续低迷概率
+    [BANDWIDTH_DROP:CONGESTED]=250    # 提高恶化为拥塞概率
 )
 
 # =============================================================================

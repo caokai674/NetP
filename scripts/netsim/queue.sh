@@ -31,22 +31,22 @@ source "$(dirname "${BASH_SOURCE[0]}")/config.sh"
 #   description   - 场景描述
 
 # 家庭宽带上行（典型 ADSL/低端光纤）
-QUEUE_HOME_UPLOAD="home_upload:2000:8:50:20:家庭上行2Mbps"
+QUEUE_HOME_UPLOAD="home_upload:1500:6:40:15:家庭上行1.5Mbps"
 
-# 移动网络 4G（典型峰值）
-QUEUE_4G="4g:10000:32:100:10:4G移动网络10Mbps"
+# 移动网络 4G（典型峰值，降低以更容易拥塞）
+QUEUE_4G="4g:5000:16:60:10:4G移动网络5Mbps"
 
-# WiFi 拥塞（多用户共享）
-QUEUE_WIFI_CONGESTED="wifi_congested:5000:16:30:15:拥塞WiFi-5Mbps"
+# WiFi 拥塞（多用户共享，降低带宽）
+QUEUE_WIFI_CONGESTED="wifi_congested:2000:8:25:10:拥塞WiFi-2Mbps"
 
 # 数据中心内网（高带宽但微突发敏感）
-QUEUE_DATACENTER="datacenter:100000:64:200:5:数据中心100Mbps"
+QUEUE_DATACENTER="datacenter:50000:32:150:5:数据中心50Mbps"
 
 # 跨国链路（带宽受限 + 高基础延迟）
-QUEUE_INTERNATIONAL="international:1000:4:20:50:跨国链路1Mbps"
+QUEUE_INTERNATIONAL="international:500:2:15:50:跨国链路0.5Mbps"
 
 # 极端拥塞（测试边界情况）
-QUEUE_EXTREME="extreme:500:2:10:100:极端拥塞0.5Mbps"
+QUEUE_EXTREME="extreme:300:1:8:100:极端拥塞0.3Mbps"
 
 # =============================================================================
 # 解析队列配置
