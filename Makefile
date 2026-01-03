@@ -102,6 +102,9 @@ BPF_OBJ := src/bpf/core.bpf.o    # eBPF目标文件
 USER_BIN := src/cpp/netpredictor # 用户态可执行文件
                                   # 控制程序的最终输出
 
+UPLOAD_BIN := upload              # 上行流量测试工具
+                                  # 跨平台 iperf3 客户端封装
+
 VMLINUX := src/bpf/vmlinux.h     # 内核类型定义头文件
                                   # 包含所有内核数据结构
                                   # 如sk_buff, tcp_sock等
@@ -111,7 +114,7 @@ VMLINUX := src/bpf/vmlinux.h     # 内核类型定义头文件
 # .PHONY告诉make这些不是真实的文件名
 # ==============================================================================
 
-.PHONY: all clean vmlinux help run
+.PHONY: all clean vmlinux help run upload
 
 # ==============================================================================
 # 默认目标: all
@@ -196,6 +199,18 @@ $(USER_BIN): src/cpp/main.cpp src/cpp/TinyNN.h src/common.h
 	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS)
 
 # ==============================================================================
+# 目标: upload
+# 编译上行流量测试工具 (跨平台)
+# ==============================================================================
+
+upload: $(UPLOAD_BIN)
+
+$(UPLOAD_BIN): upload.cpp
+	@echo "[C++] Compiling upload tool..."
+	$(CXX) -O2 -Wall -std=c++17 -o $@ $<
+	@echo "[OK] upload built successfully"
+
+# ==============================================================================
 # 目标: clean
 # 清理编译产物 (保留vmlinux.h)
 # ==============================================================================
@@ -204,7 +219,7 @@ clean:
 	@echo "[CLEAN] Removing build artifacts..."
 
 	# 删除编译产物
-	rm -f $(BPF_OBJ) $(USER_BIN)
+	rm -f $(BPF_OBJ) $(USER_BIN) $(UPLOAD_BIN)
 
 	# 提示vmlinux.h被保留
 	# 因为生成vmlinux.h比较耗时
@@ -256,11 +271,13 @@ help:
 	@echo "  cleanall - Remove all generated files including vmlinux.h"
 	@echo "  vmlinux  - Regenerate vmlinux.h"
 	@echo "  run      - Build and run (requires sudo)"
+	@echo "  upload   - Build upload tool (iperf3 wrapper)"
 	@echo "  help     - Show this help"
 	@echo ""
 	@echo "Usage:"
 	@echo "  make           # Build the project"
 	@echo "  sudo make run  # Build and run"
+	@echo "  make upload    # Build upload tool"
 	@echo ""
 
 # ==============================================================================

@@ -1260,8 +1260,12 @@ int main(int argc, char *argv[]) {
     nn_engine = std::make_unique<TinyNN>(0.01f);
 
     /* 尝试从文件加载已保存的权重 */
-    if (nn_engine->load_from_file(WEIGHT_FILE_PATH)) {
+    bool weights_loaded = nn_engine->load_from_file(WEIGHT_FILE_PATH);
+    if (weights_loaded) {
         std::cout << "[+] Loaded weights from " << WEIGHT_FILE_PATH << std::endl;
+        /* 权重已加载，跳过热身模式 */
+        warmup_mode = false;
+        train_count = WARMUP_TARGET_SAMPLES;  /* 标记热身已完成 */
     } else {
         Dashboard::print_init_step("No saved weights found, using Xavier initialization");
     }
@@ -1466,7 +1470,8 @@ int main(int argc, char *argv[]) {
 
     /* 创建并启动 Dashboard（在所有初始化消息之后）*/
     g_dashboard = std::make_unique<Dashboard>(ifname, stats_map_fd);
-    g_dashboard->warmup_mode = true;
+    g_dashboard->warmup_mode = warmup_mode;
+    g_dashboard->warmup_progress = warmup_mode ? 0 : 100;
     g_dashboard->start();
 
     /* 阶段8: 主事件循环 */
