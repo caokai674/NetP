@@ -17,7 +17,6 @@
 
 source "$(dirname "${BASH_SOURCE[0]}")/config.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/queue.sh"
-source "$(dirname "${BASH_SOURCE[0]}")/traffic.sh"
 
 # =============================================================================
 # 场景格式说明
