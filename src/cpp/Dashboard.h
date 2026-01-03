@@ -468,7 +468,7 @@ private:
             lines.push_back(oss.str());
         } else {
             oss.str(""); oss.clear();
-            oss << "│ \033[32mo\033[0m RUNNING  Uptime: "
+            oss << "│ \033[32mo\033[0m  RUNNING  Uptime: "
                 << std::setfill('0') << std::setw(2) << hours << ":"
                 << std::setw(2) << mins << ":" << std::setw(2) << secs << std::setfill(' ')
                 << "                        │";
@@ -581,11 +581,14 @@ private:
             lines.push_back("├─────────────────────────────────────────────────────┤");
             lines.push_back("│ \033[33m[DEBUG]\033[0m                                             │");
 
-            /* 准确性统计 */
-            uint64_t tp = debug_stats->true_positive.load(std::memory_order_relaxed);
-            uint64_t fp = debug_stats->false_positive.load(std::memory_order_relaxed);
-            uint64_t tn = debug_stats->true_negative.load(std::memory_order_relaxed);
-            uint64_t fn = debug_stats->false_negative.load(std::memory_order_relaxed);
+            /* 准确性统计（从内核 Map 读取）*/
+            uint64_t tp = 0, fp = 0, tn = 0, fn = 0;
+            if (stats_map_fd_ >= 0) {
+                read_stat(STAT_DEBUG_TP, tp);
+                read_stat(STAT_DEBUG_FP, fp);
+                read_stat(STAT_DEBUG_TN, tn);
+                read_stat(STAT_DEBUG_FN, fn);
+            }
 
             float precision = (tp + fp > 0) ? tp * 100.0f / (tp + fp) : 0.0f;
             float recall = (tp + fn > 0) ? tp * 100.0f / (tp + fn) : 0.0f;
@@ -607,7 +610,7 @@ private:
 
             lines.push_back("├─────────────────────────────────────────────────────┤");
 
-            /* 最近样本信息 */
+            /* 最近样本信息（从用户态收集）*/
             float last_pred = debug_stats->last_prediction.load(std::memory_order_relaxed) / 100.0f;
             float last_tgt = debug_stats->last_target.load(std::memory_order_relaxed) / 100.0f;
             float last_grad = debug_stats->last_gradient.load(std::memory_order_relaxed) / 10000.0f;
@@ -640,9 +643,9 @@ private:
 
             lines.push_back("├─────────────────────────────────────────────────────┤");
 
-            /* 活跃流统计 */
+            /* 样本计数（从用户态收集）*/
             oss.str(""); oss.clear();
-            oss << " Flows     TCP: " << std::setw(5) << debug_stats->active_tcp_flows.load(std::memory_order_relaxed)
+            oss << " Samples   TCP: " << std::setw(5) << debug_stats->active_tcp_flows.load(std::memory_order_relaxed)
                 << "  UDP: " << std::setw(5) << debug_stats->active_udp_flows.load(std::memory_order_relaxed);
             lines.push_back(make_padded_line(oss.str()));
         }

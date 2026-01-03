@@ -924,33 +924,14 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
     }
 
     /*
-     * 步骤2.5: 调试模式统计（基于内核预测值）
+     * 步骤2.5: 调试模式样本信息收集
      *
-     * 在训练之前收集准确性统计，使用内核上报的 risk_score 作为预测值，
-     * 确保统计的是真正的实时预测结果，而非训练后的值。
-     * 只统计有明确 ground_truth 的 TCP 样本。
+     * 混淆矩阵（TP/FP/TN/FN）由内核直接统计，这里只收集最近样本信息
+     * 用于仪表盘显示。
      */
     if (g_dashboard) {
         DebugStats* dbg = g_dashboard->get_debug_stats();
         if (dbg) {
-            /* 只统计有明确真实标签的 TCP 样本 */
-            if (s->flow.proto == 6 && s->ground_truth != -1) {
-                /* 使用内核上报的预测值 */
-                bool predicted_high = (s->risk_score >= 50);
-                bool actual_loss = (s->ground_truth == 1);
-
-                /* 更新混淆矩阵 */
-                if (predicted_high && actual_loss) {
-                    dbg->true_positive.fetch_add(1, std::memory_order_relaxed);
-                } else if (predicted_high && !actual_loss) {
-                    dbg->false_positive.fetch_add(1, std::memory_order_relaxed);
-                } else if (!predicted_high && !actual_loss) {
-                    dbg->true_negative.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    dbg->false_negative.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
-
             /* 记录最近样本信息 */
             dbg->last_prediction.store(s->risk_score * 100, std::memory_order_relaxed);
             dbg->last_target.store(s->ground_truth == 1 ? 10000 : 0, std::memory_order_relaxed);
@@ -965,7 +946,7 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
                 dbg->last_input[i].store((int)(input[i] * 100), std::memory_order_relaxed);
             }
 
-            /* 更新样本计数（累加而非覆盖）*/
+            /* 更新样本计数 */
             if (s->flow.proto == 6) {
                 dbg->active_tcp_flows.fetch_add(1, std::memory_order_relaxed);
             } else {
@@ -1599,13 +1580,15 @@ int main(int argc, char *argv[]) {
 
     std::cout << "\n\nShutting down..." << std::endl;
 
-    /* 保存权重到文件（在退出前持久化）*/
-    if (nn_engine) {
+    /* 保存权重到文件（仅在预热完成后才持久化，避免下次启动跳过预热）*/
+    if (nn_engine && !warmup_mode) {
         if (nn_engine->save_to_file(WEIGHT_FILE_PATH)) {
             std::cout << "Weights saved to " << WEIGHT_FILE_PATH << std::endl;
         } else {
             std::cerr << "Warning: Failed to save weights to " << WEIGHT_FILE_PATH << std::endl;
         }
+    } else if (warmup_mode) {
+        std::cout << "Warmup incomplete, weights not saved." << std::endl;
     }
 
     if (g_probe) {

@@ -383,6 +383,12 @@ struct report_ctx {
 #define STAT_GATING_FAST_PATH  20   /* 走机械快速路径的包数 */
 #define STAT_GATING_SLOW_PATH  21   /* 走 AI 慢速路径的包数 */
 
+/* 调试模式统计索引（内核态混淆矩阵）*/
+#define STAT_DEBUG_TP          26   /* True Positive: 预测高风险且实际丢包 */
+#define STAT_DEBUG_FP          27   /* False Positive: 预测高风险但无丢包 */
+#define STAT_DEBUG_TN          28   /* True Negative: 预测低风险且无丢包 */
+#define STAT_DEBUG_FN          29   /* False Negative: 预测低风险但实际丢包 */
+
 /* --------------------------------------------------------------------------
  * 第十二部分补充：UDP 机械门控参数
  *

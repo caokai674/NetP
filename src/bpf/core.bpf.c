@@ -1202,10 +1202,13 @@ int net_predictor(struct __sk_buff *skb) {
      * TCP模式：使用内核维护的rtt_min（需重新获取btsk指针）
      * UDP模式：使用探测基线baseline_rtt_us作为rtt_min替代
      *
-     * 注意：slow_ema 是定点数（×256），baseline_rtt_us 是原始微秒值，
-     *       计算时需要先将 slow_ema 右移8位转换为原始微秒值。
+     * 缩放调整：使用 << 5（×32）而非 << 8（×256）
+     *   - 排队比例可能很大（10x-100x），×256 容易钳位
+     *   - ×32 使得 128 倍排队比例 → 4096 → 归一化后 16
      */
     {
+        #define QUEUE_SCALE_BITS 5  /* 排队深度缩放因子 */
+
         if (is_tcp) {
             /* 重新获取 TCP sock 指针（原 btsk 已离开作用域）*/
             struct bpf_tcp_sock *btsk_q = NULL;
@@ -1218,7 +1221,7 @@ int net_predictor(struct __sk_buff *skb) {
                 u32 rtt_min = btsk_q->rtt_min;
                 u32 srtt = btsk_q->srtt_us;
                 if (rtt_min > 0 && srtt >= rtt_min) {
-                    input[5] = (int)(((u64)(srtt - rtt_min) << UNIFIED_SCALE_BITS) / rtt_min);
+                    input[5] = (int)(((u64)(srtt - rtt_min) << QUEUE_SCALE_BITS) / rtt_min);
                 } else {
                     input[5] = 0;
                 }
@@ -1234,7 +1237,7 @@ int net_predictor(struct __sk_buff *skb) {
                 int slow_us = (int)(ctx->slow_ema >> 8);
                 int queue = slow_us - (int)probe->baseline_rtt_us;
                 if (queue > 0) {
-                    input[5] = (int)(((u64)queue << UNIFIED_SCALE_BITS) / probe->baseline_rtt_us);
+                    input[5] = (int)(((u64)queue << QUEUE_SCALE_BITS) / probe->baseline_rtt_us);
                 } else {
                     input[5] = 0;
                 }
@@ -1258,10 +1261,13 @@ int net_predictor(struct __sk_buff *skb) {
      *
      * 公式：oscillation = -(fast-mid) × (mid-slow) / slow²
      *
-     * 注意：eBPF 不支持有符号除法（sdiv），需要转换为无符号除法。
-     *       先计算符号，再用无符号数进行运算，最后还原符号。
+     * 缩放调整：使用 << 6（×64）而非 << 10（×1024）
+     *   - 乘积结果可能很大，×1024 容易钳位
+     *   - ×64 提供足够的灵敏度同时避免溢出
      */
     {
+        #define OSC_SCALE_BITS 6  /* 震荡指数缩放因子 */
+
         s64 f_m = (s64)ctx->fast_ema - (s64)ctx->mid_ema;
         s64 m_s = (s64)ctx->mid_ema - (s64)ctx->slow_ema;
         s64 product = f_m * m_s;
@@ -1272,12 +1278,12 @@ int net_predictor(struct __sk_buff *skb) {
         if (divisor < 256) divisor = 256;  /* 最小分母，防止结果爆炸 */
 
         /* eBPF 不支持有符号除法，需要转换为无符号运算
-         * 负号使震荡时为正值，<<10 放大结果以匹配其他维度范围
+         * 负号使震荡时为正值
          */
         s64 neg_product = -product;
         int osc_sign = (neg_product >= 0) ? 1 : -1;
         u64 abs_product = (neg_product >= 0) ? (u64)neg_product : (u64)(-neg_product);
-        u64 scaled = abs_product << 10;
+        u64 scaled = abs_product << OSC_SCALE_BITS;
         u64 abs_result = scaled / (u64)divisor;
         input[6] = osc_sign * (int)abs_result;
     }
@@ -1451,6 +1457,28 @@ int net_predictor(struct __sk_buff *skb) {
 
 data_report:
     ;  /* 标签后需要空语句 */
+
+    /*
+     * 调试统计：更新内核态混淆矩阵
+     *
+     * 只统计有明确真实标签的 TCP 样本（ground_truth != -1）
+     * 预测阈值：output >= 50 视为高风险预测
+     * 无论快速路径还是慢速路径都会执行统计
+     */
+    if (is_tcp && ground_truth != -1) {
+        int predicted_high = (output >= 50);
+        int actual_loss = (ground_truth == 1);
+
+        if (predicted_high && actual_loss) {
+            update_stat(STAT_DEBUG_TP);
+        } else if (predicted_high && !actual_loss) {
+            update_stat(STAT_DEBUG_FP);
+        } else if (!predicted_high && !actual_loss) {
+            update_stat(STAT_DEBUG_TN);
+        } else {
+            update_stat(STAT_DEBUG_FN);
+        }
+    }
 
     /*
      * 步骤 11：双通道分级采样（解决优先级反转问题）
