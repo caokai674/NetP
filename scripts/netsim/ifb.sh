@@ -57,15 +57,24 @@ setup_ifb_ingress() {
     # 1. 检查 IFB 模块
     check_ifb_available || return 1
 
-    # 2. 清理旧配置
-    cleanup_ifb_ingress "$iface" 2>/dev/null
+    # 2. 强制清理旧配置（确保彻底删除）
+    tc qdisc del dev "$iface" ingress 2>/dev/null || true
+    tc qdisc del dev "$IFB_DEV" root 2>/dev/null || true
+    ip link set "$IFB_DEV" down 2>/dev/null || true
+    ip link del "$IFB_DEV" 2>/dev/null || true
+    sleep 0.1  # 等待内核释放资源
 
     # 3. 启用 IFB 设备
     ip link add "$IFB_DEV" type ifb 2>/dev/null || true
     ip link set "$IFB_DEV" up
 
-    # 4. 在物理接口上添加 ingress qdisc
-    tc qdisc add dev "$iface" handle ffff: ingress
+    # 4. 在物理接口上添加 ingress qdisc（先删后加确保干净）
+    tc qdisc del dev "$iface" ingress 2>/dev/null || true
+    tc qdisc add dev "$iface" handle ffff: ingress || {
+        echo -e "${RED}错误: 无法在 $iface 上添加 ingress qdisc${NC}" >&2
+        echo "可能被其他程序占用，尝试: sudo tc qdisc del dev $iface ingress" >&2
+        return 1
+    }
 
     # 5. 将入站流量重定向到 IFB 设备
     # action mirred egress redirect: 把匹配的包复制到 ifb0 的 egress
