@@ -68,21 +68,45 @@ setup_ifb_ingress() {
     ip link add "$IFB_DEV" type ifb 2>/dev/null || true
     ip link set "$IFB_DEV" up
 
-    # 4. 在物理接口上添加 ingress qdisc（先删后加确保干净）
-    tc qdisc del dev "$iface" ingress 2>/dev/null || true
-    tc qdisc add dev "$iface" handle ffff: ingress || {
-        echo -e "${RED}错误: 无法在 $iface 上添加 ingress qdisc${NC}" >&2
-        echo "可能被其他程序占用，尝试: sudo tc qdisc del dev $iface ingress" >&2
-        return 1
-    }
+    # 4. 在物理接口上添加 ingress qdisc
+    # 检查是否存在 clsact qdisc（netpredictor 使用它）
+    local has_clsact=false
+    local ingress_parent="ffff:"
+    
+    # 调试：显示当前 qdisc 配置
+    echo "  当前 qdisc 配置:"
+    tc qdisc show dev "$iface" 2>&1 | sed 's/^/    /'
+    
+    if tc qdisc show dev "$iface" 2>/dev/null | grep -q "clsact"; then
+        has_clsact=true
+        ingress_parent="ffff:fff2"  # clsact ingress 的 parent handle
+        echo "  检测到 clsact qdisc，将使用 clsact ingress"
+    else
+        # 没有 clsact，添加独立的 ingress qdisc
+        # 先彻底清理
+        tc qdisc del dev "$iface" ingress 2>/dev/null || true
+        tc qdisc del dev "$iface" clsact 2>/dev/null || true
+        sleep 0.2
+        
+        tc qdisc add dev "$iface" handle ffff: ingress 2>&1 || {
+            echo -e "${RED}错误: 无法在 $iface 上添加 ingress qdisc${NC}" >&2
+            echo "当前 qdisc:" >&2
+            tc qdisc show dev "$iface" 2>&1 | sed 's/^/  /' >&2
+            echo "尝试: sudo tc qdisc del dev $iface ingress" >&2
+            return 1
+        }
+    fi
 
     # 5. 将入站流量重定向到 IFB 设备
     # action mirred egress redirect: 把匹配的包复制到 ifb0 的 egress
-    tc filter add dev "$iface" parent ffff: protocol ip u32 match u32 0 0 \
+    # 先清理可能存在的旧 filter
+    tc filter del dev "$iface" parent "$ingress_parent" 2>/dev/null || true
+    
+    tc filter add dev "$iface" parent "$ingress_parent" protocol ip u32 match u32 0 0 \
         action mirred egress redirect dev "$IFB_DEV"
 
     # 也处理 IPv6 流量
-    tc filter add dev "$iface" parent ffff: protocol ipv6 u32 match u32 0 0 \
+    tc filter add dev "$iface" parent "$ingress_parent" protocol ipv6 u32 match u32 0 0 \
         action mirred egress redirect dev "$IFB_DEV" 2>/dev/null || true
 
     # 6. 在 IFB 设备上配置 HTB + fq_codel（与 queue.sh 类似）
@@ -158,8 +182,14 @@ get_ifb_queue_stats() {
 cleanup_ifb_ingress() {
     local iface="$1"
 
-    # 删除物理接口的 ingress qdisc
-    tc qdisc del dev "$iface" ingress 2>/dev/null || true
+    # 检查是否使用 clsact（不要删除 clsact，只删除 filter）
+    if tc qdisc show dev "$iface" 2>/dev/null | grep -q "clsact"; then
+        # 只删除我们添加的 filter，保留 clsact qdisc
+        tc filter del dev "$iface" parent ffff:fff2 2>/dev/null || true
+    else
+        # 删除独立的 ingress qdisc
+        tc qdisc del dev "$iface" ingress 2>/dev/null || true
+    fi
 
     # 删除 IFB 设备的 qdisc
     tc qdisc del dev "$IFB_DEV" root 2>/dev/null || true
