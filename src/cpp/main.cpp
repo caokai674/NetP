@@ -121,6 +121,9 @@ static bool g_tc_hook_created = false;
 /* 神经网络实例（延迟初始化，等待随机数种子设置后创建）*/
 static std::unique_ptr<TinyNN> nn_engine;
 
+/* 权重文件持久化路径 */
+static const char* WEIGHT_FILE_PATH = "/var/netpredictor/weights.bin";
+
 /* BPF Map 文件描述符（-1 表示未初始化）*/
 static int weight_map_fd = -1;        /* 权重 Map，用于同步神经网络权重到内核 */
 static int policy_map_fd = -1;        /* 策略 Map，用于更新采样率等配置 */
@@ -1256,6 +1259,13 @@ int main(int argc, char *argv[]) {
     srand(static_cast<unsigned int>(time(nullptr)));
     nn_engine = std::make_unique<TinyNN>(0.01f);
 
+    /* 尝试从文件加载已保存的权重 */
+    if (nn_engine->load_from_file(WEIGHT_FILE_PATH)) {
+        std::cout << "[+] Loaded weights from " << WEIGHT_FILE_PATH << std::endl;
+    } else {
+        Dashboard::print_init_step("No saved weights found, using Xavier initialization");
+    }
+
     const char *ifname = "eth0";
     if (argc > 1) {
         ifname = argv[1];
@@ -1513,6 +1523,15 @@ int main(int argc, char *argv[]) {
     }
 
     std::cout << "\n\nShutting down..." << std::endl;
+
+    /* 保存权重到文件（在退出前持久化）*/
+    if (nn_engine) {
+        if (nn_engine->save_to_file(WEIGHT_FILE_PATH)) {
+            std::cout << "Weights saved to " << WEIGHT_FILE_PATH << std::endl;
+        } else {
+            std::cerr << "Warning: Failed to save weights to " << WEIGHT_FILE_PATH << std::endl;
+        }
+    }
 
     if (g_probe) {
         g_probe->stop();

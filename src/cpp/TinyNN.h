@@ -53,6 +53,10 @@
 #include <random>        /* 随机数生成：std::mt19937, std::uniform_real_distribution */
 #include <cstring>       /* 内存操作：std::memset */
 #include <iostream>      /* 输入输出：std::cout, std::endl */
+#include <fstream>       /* 文件 I/O：std::ifstream, std::ofstream */
+#include <sys/stat.h>    /* 目录操作：mkdir */
+#include <cerrno>        /* 错误码：errno */
+#include <string>        /* 字符串：std::string */
 
 #include "../common.h"   /* 共享定义：INPUT_DIM, HIDDEN_DIM, model_weights */
 
@@ -389,6 +393,116 @@ public:
         int total_params = INPUT_DIM * HIDDEN_DIM + HIDDEN_DIM +
                            HIDDEN_DIM * OUTPUT_DIM + OUTPUT_DIM;
         std::cout << "Total parameters: " << total_params << std::endl;
+    }
+
+    /* ----------------------------------------------------------------------
+     * save_to_file - 保存权重到文件
+     *
+     * 将神经网络的所有权重保存到二进制文件中，用于持久化存储。
+     * 如果目录不存在，会自动创建。
+     *
+     * 文件格式（二进制）：
+     *   - w1[INPUT_DIM][HIDDEN_DIM]: 第一层权重
+     *   - b1[HIDDEN_DIM]: 第一层偏置
+     *   - w2[HIDDEN_DIM][OUTPUT_DIM]: 第二层权重
+     *   - b2[OUTPUT_DIM]: 第二层偏置
+     *   - learning_rate: 学习率
+     *
+     * 参数：
+     *   path - 文件完整路径
+     *
+     * 返回值：
+     *   true - 保存成功
+     *   false - 保存失败
+     * ---------------------------------------------------------------------- */
+
+    bool save_to_file(const std::string& path) const {
+        /* 创建目录（如果不存在）*/
+        size_t last_slash = path.rfind('/');
+        if (last_slash != std::string::npos) {
+            std::string dir = path.substr(0, last_slash);
+            if (mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST) {
+                std::cerr << "[TinyNN] Failed to create directory: " << dir << std::endl;
+                return false;
+            }
+        }
+
+        /* 写入权重文件 */
+        std::ofstream file(path, std::ios::binary);
+        if (!file.is_open()) {
+            std::cerr << "[TinyNN] Failed to open file for writing: " << path << std::endl;
+            return false;
+        }
+
+        /* 写入魔数和版本号，用于文件格式验证 */
+        const uint32_t magic = 0x4E4E5459;  /* "TYNN" 倒序 */
+        const uint32_t version = 1;
+        file.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+        file.write(reinterpret_cast<const char*>(&version), sizeof(version));
+
+        /* 写入权重 */
+        file.write(reinterpret_cast<const char*>(w1), sizeof(w1));
+        file.write(reinterpret_cast<const char*>(b1), sizeof(b1));
+        file.write(reinterpret_cast<const char*>(w2), sizeof(w2));
+        file.write(reinterpret_cast<const char*>(b2), sizeof(b2));
+        file.write(reinterpret_cast<const char*>(&learning_rate), sizeof(learning_rate));
+
+        if (!file.good()) {
+            std::cerr << "[TinyNN] Error writing to file: " << path << std::endl;
+            return false;
+        }
+
+        return true;
+    }
+
+    /* ----------------------------------------------------------------------
+     * load_from_file - 从文件加载权重
+     *
+     * 从二进制文件中读取神经网络的所有权重。
+     *
+     * 参数：
+     *   path - 文件完整路径
+     *
+     * 返回值：
+     *   true - 加载成功
+     *   false - 文件不存在或格式错误
+     * ---------------------------------------------------------------------- */
+
+    bool load_from_file(const std::string& path) {
+        std::ifstream file(path, std::ios::binary);
+        if (!file.is_open()) {
+            /* 文件不存在不是错误，只是需要新建 */
+            return false;
+        }
+
+        /* 验证魔数和版本号 */
+        uint32_t magic = 0, version = 0;
+        file.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+        file.read(reinterpret_cast<char*>(&version), sizeof(version));
+
+        if (magic != 0x4E4E5459) {
+            std::cerr << "[TinyNN] Invalid file format (bad magic number)" << std::endl;
+            return false;
+        }
+
+        if (version != 1) {
+            std::cerr << "[TinyNN] Unsupported file version: " << version << std::endl;
+            return false;
+        }
+
+        /* 读取权重 */
+        file.read(reinterpret_cast<char*>(w1), sizeof(w1));
+        file.read(reinterpret_cast<char*>(b1), sizeof(b1));
+        file.read(reinterpret_cast<char*>(w2), sizeof(w2));
+        file.read(reinterpret_cast<char*>(b2), sizeof(b2));
+        file.read(reinterpret_cast<char*>(&learning_rate), sizeof(learning_rate));
+
+        if (!file.good()) {
+            std::cerr << "[TinyNN] Error reading from file: " << path << std::endl;
+            return false;
+        }
+
+        return true;
     }
 };
 
