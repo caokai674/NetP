@@ -4,7 +4,7 @@
 # 自动检查 iperf3 服务端并生成测试流量
 # =============================================================================
 
-TARGET="${1:-localhost}"
+TARGET="${1:-127.0.0.1}"  # 使用 127.0.0.1 而非 localhost，避免 IPv6
 BANDWIDTH="${2:-5M}"
 DURATION="${3:-120}"
 PARALLEL="${4:-4}"
@@ -63,7 +63,7 @@ echo "开始生成上行流量..."
 echo ""
 
 # 运行测试
-iperf3 -c "$TARGET" -t "$DURATION" -b "$BANDWIDTH" -P "$PARALLEL"
+iperf3 -4 -c "$TARGET" -t "$DURATION" -b "$BANDWIDTH" -P "$PARALLEL"
 
 EXIT_CODE=$?
 
