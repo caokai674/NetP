@@ -99,8 +99,8 @@ BPF_OBJ := src/bpf/core.bpf.o    # eBPF目标文件
                                   # 编译后的BPF字节码
                                   # 将被加载到内核中执行
 
-USER_BIN := src/cpp/netpredictor # 用户态可执行文件
-                                  # 控制程序的最终输出
+USER_BIN := netpredictor         # 用户态可执行文件
+                                  # 控制程序的最终输出（项目根目录）
 
 UPLOAD_BIN := upload              # 上行流量测试工具
                                   # 跨平台 iperf3 客户端封装

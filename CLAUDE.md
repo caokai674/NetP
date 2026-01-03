@@ -22,12 +22,12 @@ make clean
 make vmlinux
 
 # 直接运行（需要 root 权限）
-sudo ./src/cpp/netpredictor [网卡名]
-# 示例：sudo ./src/cpp/netpredictor eth0
+sudo ./netpredictor [网卡名]
+# 示例：sudo ./netpredictor eth0
 
 # 网络模拟测试
-sudo ./scripts/netsim.sh [网卡] [时长秒] [场景]
-# 示例：sudo ./scripts/netsim.sh eth0 120 congestion
+sudo ./scripts/netsim_causal.sh [网卡] [时长秒] [场景]
+# 示例：sudo ./scripts/netsim_causal.sh eth0 120 congestion
 # 场景：congestion, oscillation, route_change, burst, wifi, international, datacenter, all
 ```
 
