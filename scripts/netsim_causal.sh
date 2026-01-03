@@ -16,7 +16,7 @@
 #     → 延迟和丢包是"自然产生"的
 #
 # 使用方式：
-#   sudo ./scripts/netsim_causal.sh [场景] [时长] [接口] [马尔可夫强度]
+#   sudo ./scripts/netsim_causal.sh [接口] [场景] [时长] [马尔可夫强度]
 #
 # 场景选项：
 #   progressive   - 渐进式拥塞（有明显预警窗口）
@@ -32,13 +32,13 @@
 #
 # 示例：
 #   # 本地测试（需要先启动 iperf3 -s）
-#   sudo ./scripts/netsim_causal.sh progressive 60
+#   sudo ./scripts/netsim_causal.sh lo progressive 60
 #
 #   # 远程测试（需要远端运行 iperf3 -s）
-#   TRAFFIC_TARGET=192.168.1.100 sudo ./scripts/netsim_causal.sh burst 60
+#   TRAFFIC_TARGET=192.168.1.100 sudo ./scripts/netsim_causal.sh eth0 burst 60
 #
 #   # 马尔可夫混沌模式（激烈程度 7）
-#   sudo ./scripts/netsim_causal.sh markov 120 lo 7
+#   sudo ./scripts/netsim_causal.sh lo markov 120 7
 # =============================================================================
 
 set -e
@@ -48,23 +48,50 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # 加载模块
 source "$SCRIPT_DIR/netsim/config.sh"
 source "$SCRIPT_DIR/netsim/queue.sh"
-source "$SCRIPT_DIR/netsim/traffic.sh"
 source "$SCRIPT_DIR/netsim/causal_scenarios.sh"
-source "$SCRIPT_DIR/netsim/probe.sh"
+source "$SCRIPT_DIR/netsim/ifb.sh"
 
 # =============================================================================
 # 参数解析
 # =============================================================================
-SCENARIO="${1:-progressive}"
-DURATION="${2:-60}"
-INTERFACE="${3:-lo}"
-MARKOV_INTENSITY="${4:-5}"  # 马尔可夫场景激烈程度（默认5）
+INTERFACE="${1:-lo}"
+SCENARIO="${2:-markov}"
+DURATION="${3:-6000}"
+MARKOV_INTENSITY="${4:-5}"
 
-# 流量目标（默认本地）
-TRAFFIC_TARGET="${TRAFFIC_TARGET:-127.0.0.1}"
-TRAFFIC_PORT="${TRAFFIC_PORT:-5201}"
+# 帮助信息
+if [[ "$1" == "--help" ]] || [[ "$1" == "-h" ]]; then
+    echo "用法: $0 [接口] [场景] [时长] [激烈程度]"
+    echo ""
+    echo "功能: 接管网卡的上行和下行流量，动态调整带宽限制，模拟网络拥塞"
+    echo "      脚本不产生流量，请自行产生网络活动（浏览网页、下载、看视频等）"
+    echo ""
+    echo "位置参数:"
+    echo "  接口       网络接口名 (默认: lo)"
+    echo "  场景       测试场景 (默认: markov)"
+    echo "  时长       持续秒数 (默认: 6000)"
+    echo "  激烈程度   马尔可夫强度 1-10 (默认: 5)"
+    echo ""
+    echo "场景选项:"
+    echo "  markov        - 马尔可夫随机场景（推荐）"
+    echo "  progressive   - 渐进式拥塞"
+    echo "  burst         - 突发冲击"
+    echo "  oscillation   - 周期性波动"
+    echo "  bandwidth_drop- 带宽下降"
+    echo "  incast        - 微突发"
+    echo ""
+    echo "示例:"
+    echo "  sudo $0 wlp6s0 markov 60 7"
+    exit 0
+fi
 
-# 默认瓶颈带宽（马尔可夫模式使用）
+# 验证激烈程度是数字
+if ! [[ "$MARKOV_INTENSITY" =~ ^[0-9]+$ ]]; then
+    echo -e "${RED}错误: 激烈程度必须是数字 (1-10)，收到: $MARKOV_INTENSITY${NC}" >&2
+    exit 1
+fi
+
+# 默认瓶颈带宽
 DEFAULT_BOTTLENECK_KBIT=5000
 
 # =============================================================================
@@ -79,10 +106,22 @@ show_causal_status() {
     local elapsed="$6"
     local remaining="$7"
 
-    # 获取队列统计
-    local q_stats
-    q_stats=$(get_queue_stats "$INTERFACE")
-    IFS=':' read -r backlog_bytes backlog_pkts drops overlimits <<< "$q_stats"
+    # 获取队列统计（上行 + 下行）
+    local egress_stats ingress_stats
+    egress_stats=$(get_queue_stats "$INTERFACE")
+    ingress_stats=$(get_ifb_queue_stats 2>/dev/null || echo "0:0:0:0")
+    
+    # 解析统计数据
+    local eg_bytes eg_pkts eg_drops eg_over
+    local in_bytes in_pkts in_drops in_over
+    IFS=':' read -r eg_bytes eg_pkts eg_drops eg_over <<< "$egress_stats"
+    IFS=':' read -r in_bytes in_pkts in_drops in_over <<< "$ingress_stats"
+    
+    # 合并统计
+    local backlog_bytes=$((eg_bytes + in_bytes))
+    local backlog_pkts=$((eg_pkts + in_pkts))
+    local drops=$((eg_drops + in_drops))
+    local overlimits=$((eg_over + in_over))
 
     # 计算队列延迟
     local queue_delay_us
@@ -96,9 +135,9 @@ show_causal_status() {
     clear
 
     echo "╔══════════════════════════════════════════════════════════════════════╗"
-    echo "║           NetPredictor - 因果模式网络模拟器 (Causal Mode)            ║"
+    echo "║         NetPredictor - 因果模式网络模拟器 [双向限速]                 ║"
     echo "╠══════════════════════════════════════════════════════════════════════╣"
-    printf "║ 场景: %-20s  接口: %-10s  目标: %-15s ║\n" "$scenario" "$INTERFACE" "$TRAFFIC_TARGET"
+    printf "║ 场景: %-20s  接口: %-30s ║\n" "$scenario" "$INTERFACE"
     printf "║ 时间: %3d秒 / %3d秒          剩余: %3d秒                            ║\n" "$elapsed" "$DURATION" "$remaining"
     echo "╠══════════════════════════════════════════════════════════════════════╣"
     printf "║ 当前阶段: %-58s ║\n" "$phase_desc"
@@ -173,10 +212,22 @@ show_markov_causal_status() {
     local intensity="$9"
     local transition_count="${10}"
 
-    # 获取队列统计
-    local q_stats
-    q_stats=$(get_queue_stats "$INTERFACE")
-    IFS=':' read -r backlog_bytes backlog_pkts drops overlimits <<< "$q_stats"
+    # 获取队列统计（上行 + 下行）
+    local egress_stats ingress_stats
+    egress_stats=$(get_queue_stats "$INTERFACE")
+    ingress_stats=$(get_ifb_queue_stats 2>/dev/null || echo "0:0:0:0")
+    
+    # 解析统计数据
+    local eg_bytes eg_pkts eg_drops eg_over
+    local in_bytes in_pkts in_drops in_over
+    IFS=':' read -r eg_bytes eg_pkts eg_drops eg_over <<< "$egress_stats"
+    IFS=':' read -r in_bytes in_pkts in_drops in_over <<< "$ingress_stats"
+    
+    # 合并统计
+    local backlog_bytes=$((eg_bytes + in_bytes))
+    local backlog_pkts=$((eg_pkts + in_pkts))
+    local drops=$((eg_drops + in_drops))
+    local overlimits=$((eg_over + in_over))
 
     # 计算有效瓶颈带宽
     local effective_bw=$((bottleneck_kbit * bw_factor / 100))
@@ -199,7 +250,7 @@ show_markov_causal_status() {
     clear
 
     echo "╔══════════════════════════════════════════════════════════════════════╗"
-    echo "║      NetPredictor - 因果马尔可夫模拟器 (Causal Markov Mode)          ║"
+    echo "║       NetPredictor - 因果马尔可夫模拟器 [双向限速]                   ║"
     echo "╠══════════════════════════════════════════════════════════════════════╣"
     printf "║ 激烈程度: %-3d    状态转移: %-4d 次    接口: %-10s             ║\n" "$intensity" "$transition_count" "$INTERFACE"
     printf "║ 时间: %3d秒 / %3d秒          剩余: %3d秒                            ║\n" "$elapsed" "$DURATION" "$remaining"
@@ -294,24 +345,28 @@ run_markov_causal_scenario() {
 
     echo "场景: 马尔可夫因果模拟 (激烈程度: $intensity)"
     echo "瓶颈带宽: ${DEFAULT_BOTTLENECK_KBIT} kbit/s"
+    echo "限速模式: 双向 (上行 + 下行)"
     echo ""
 
-    # 设置队列（使用默认配置）
+    # 同时设置上行和下行限速
     echo "正在配置队列..."
+    echo "  上行: tc htb (出站流量)"
     setup_queue_htb "$INTERFACE" "$QUEUE_WIFI_CONGESTED"
+    echo "  下行: IFB (入站流量)"
+    setup_ifb_ingress "$INTERFACE" "$DEFAULT_BOTTLENECK_KBIT" 30 15
 
-    # 如果是本地测试，启动 iperf3 服务端
-    if [ "$TRAFFIC_TARGET" = "127.0.0.1" ]; then
-        echo "启动本地 iperf3 服务端..."
-        start_iperf3_server "$TRAFFIC_PORT"
-        sleep 1
-    fi
+    echo ""
+    echo -e "${CYAN}════════════════════════════════════════════════════════════════${NC}"
+    echo -e "${CYAN}  已接管 $INTERFACE 的所有流量（上行 + 下行）${NC}"
+    echo -e "${CYAN}  请自行产生网络流量（浏览网页、下载/上传文件、看视频等）${NC}"
+    echo -e "${CYAN}════════════════════════════════════════════════════════════════${NC}"
+    echo ""
+    sleep 2
 
     # 初始化马尔可夫引擎
     init_causal_markov_engine "$intensity"
 
     local start_time=$(date +%s)
-    local last_send_rate=0
 
     # 隐藏光标
     tput civis 2>/dev/null || true
@@ -340,36 +395,14 @@ run_markov_causal_scenario() {
         local load_info=$(get_causal_load_info)
         IFS=':' read -r current_load bw_factor <<< "$load_info"
 
-        # 计算发送速率
-        local send_rate=$(calc_causal_send_rate "$DEFAULT_BOTTLENECK_KBIT")
-
-        # 如果发送速率变化超过 10%，更新流量
-        local rate_diff=$((send_rate - last_send_rate))
-        [ $rate_diff -lt 0 ] && rate_diff=$((-rate_diff))
-        local rate_threshold=$((last_send_rate / 10))
-        [ $rate_threshold -lt 100 ] && rate_threshold=100
-
-        if [ $rate_diff -gt $rate_threshold ] || [ $last_send_rate -eq 0 ]; then
-            stop_all_traffic
-            sleep 0.1
-
-            # 启动新流量
-            iperf3 -c "$TRAFFIC_TARGET" -p "$TRAFFIC_PORT" -u \
-                -b "${send_rate}K" \
-                -t "$remaining" \
-                &>/dev/null &
-            echo $! > "$TRAFFIC_PID_FILE"
-
-            last_send_rate=$send_rate
-        fi
-
-        # 如果带宽因子变化，动态调整带宽
+        # 动态调整带宽限制（上行 + 下行）
+        local effective_bw=$DEFAULT_BOTTLENECK_KBIT
         if [ "$bw_factor" -ne 100 ]; then
-            local effective_bw=$((DEFAULT_BOTTLENECK_KBIT * bw_factor / 100))
-            adjust_bandwidth "$INTERFACE" "$effective_bw"
-        else
-            adjust_bandwidth "$INTERFACE" "$DEFAULT_BOTTLENECK_KBIT"
+            effective_bw=$((DEFAULT_BOTTLENECK_KBIT * bw_factor / 100))
         fi
+
+        adjust_bandwidth "$INTERFACE" "$effective_bw"
+        adjust_ifb_bandwidth "$effective_bw"
 
         # 显示状态
         show_markov_causal_status \
@@ -397,8 +430,6 @@ run_markov_causal_scenario() {
 # 运行预定义场景
 # =============================================================================
 run_predefined_scenario() {
-    local tool="$1"
-
     # 获取场景配置
     local bottleneck_config phases_name
     while IFS= read -r line; do
@@ -415,23 +446,23 @@ run_predefined_scenario() {
     echo "场景: $SCENARIO"
     echo "瓶颈带宽: ${bottleneck_kbit} kbit/s"
     echo "队列深度: $Q_LIMIT 包"
+    echo "限速模式: 双向 (上行 + 下行)"
     echo ""
 
-    # 设置队列
+    # 同时设置上行和下行限速
     echo "正在配置队列..."
+    echo "  上行: tc htb (出站流量)"
     setup_queue_htb "$INTERFACE" "$bottleneck_config"
+    echo "  下行: IFB (入站流量)"
+    setup_ifb_ingress "$INTERFACE" "$bottleneck_kbit" "$Q_LIMIT" "$Q_TARGET"
 
-    # 如果是本地测试，启动 iperf3 服务端
-    if [ "$TRAFFIC_TARGET" = "127.0.0.1" ]; then
-        echo "启动本地 iperf3 服务端..."
-        start_iperf3_server "$TRAFFIC_PORT"
-        sleep 1
-    fi
-
-    # 启动探测
-    touch "$RUNNING_FLAG"
-    probe_loop "$TRAFFIC_TARGET" &
-    PROBE_PID=$!
+    echo ""
+    echo -e "${CYAN}════════════════════════════════════════════════════════════════${NC}"
+    echo -e "${CYAN}  已接管 $INTERFACE 的所有流量（上行 + 下行）${NC}"
+    echo -e "${CYAN}  请自行产生网络流量（浏览网页、下载/上传文件、看视频等）${NC}"
+    echo -e "${CYAN}════════════════════════════════════════════════════════════════${NC}"
+    echo ""
+    sleep 2
 
     # 获取场景阶段数组
     local -n phases_ref="$phases_name"
@@ -480,31 +511,23 @@ run_predefined_scenario() {
             target_phase=$i
         done
 
-        # 阶段切换
+        # 阶段切换时调整带宽
         if [ $target_phase -ne $current_phase ]; then
             current_phase=$target_phase
 
             # 解析新阶段
             parse_causal_phase "${phases_ref[$current_phase]}"
 
-            # 计算发送速率
-            local send_rate
-            send_rate=$(calc_send_rate "$bottleneck_kbit" "$PHASE_LOAD")
-
-            # 停止旧流量，启动新流量
-            stop_all_traffic
-            sleep 0.2
-
-            if [ "$tool" = "iperf3" ]; then
-                local phase_dur=$((PHASE_DURATION * scale / 100))
-                [ $phase_dur -lt 1 ] && phase_dur=1
-
-                iperf3 -c "$TRAFFIC_TARGET" -p "$TRAFFIC_PORT" -u \
-                    -b "${send_rate}K" \
-                    -t "$phase_dur" \
-                    &>/dev/null &
-                echo $! > "$TRAFFIC_PID_FILE"
+            # 根据负载百分比计算等效带宽限制
+            # 例如：负载 150% 时，带宽限制为基准的 67%（模拟过载）
+            local effective_bw=$bottleneck_kbit
+            if [ "$PHASE_LOAD" -gt 100 ]; then
+                effective_bw=$((bottleneck_kbit * 100 / PHASE_LOAD))
             fi
+
+            # 同时调整上行和下行带宽
+            adjust_bandwidth "$INTERFACE" "$effective_bw"
+            adjust_ifb_bandwidth "$effective_bw"
         fi
 
         # 解析当前阶段用于显示
@@ -535,35 +558,29 @@ cleanup_causal() {
     echo ""
     echo -e "${YELLOW}正在清理...${NC}"
 
-    # 停止流量生成
-    stop_all_traffic
+    # 获取最终统计（在清理前获取）
+    local egress_stats ingress_stats
+    egress_stats=$(get_queue_stats "$INTERFACE" 2>/dev/null || echo "0:0:0:0")
+    ingress_stats=$(get_ifb_queue_stats 2>/dev/null || echo "0:0:0:0")
+    
+    local eg_drops in_drops
+    IFS=':' read -r _ _ eg_drops _ <<< "$egress_stats"
+    IFS=':' read -r _ _ in_drops _ <<< "$ingress_stats"
+    local final_drops=$((eg_drops + in_drops))
 
-    # 停止探测
-    rm -f "$RUNNING_FLAG"
-    if [ -n "$PROBE_PID" ] && kill -0 "$PROBE_PID" 2>/dev/null; then
-        kill "$PROBE_PID" 2>/dev/null || true
-        wait "$PROBE_PID" 2>/dev/null || true
-    fi
-
-    # 清理队列配置
+    # 清理队列配置（上行 + 下行）
+    cleanup_ifb_ingress "$INTERFACE"
     cleanup_queue "$INTERFACE"
-
-    # 显示最终统计
-    local q_stats
-    q_stats=$(get_queue_stats "$INTERFACE" 2>/dev/null || echo "0:0:0:0")
-    IFS=':' read -r _ _ final_drops _ <<< "$q_stats"
 
     echo ""
     echo "════════════════════════════════════════════════════════════════"
     echo "                        因果模拟完成"
     echo "════════════════════════════════════════════════════════════════"
     echo "  场景: $SCENARIO"
-    echo "  总丢包: $final_drops 包"
+    echo "  接口: $INTERFACE"
+    echo "  限速模式: 双向 (上行 + 下行)"
+    echo "  总丢包: $final_drops 包 (上行: $eg_drops, 下行: $in_drops)"
     echo ""
-    echo "  与效果模拟的区别："
-    echo "    ✓ 丢包是由队列溢出自然产生的"
-    echo "    ✓ RTT 上升是由队列堆积自然产生的"
-    echo "    ✓ 存在真实的「到达率 > 服务率」因果链"
     echo "════════════════════════════════════════════════════════════════"
 }
 
@@ -577,15 +594,8 @@ main() {
         exit 1
     fi
 
-    # 检查流量工具
-    local tool
-    tool=$(detect_traffic_tool)
-    if [ "$tool" = "none" ]; then
-        echo -e "${RED}错误: 未找到流量生成工具${NC}"
-        echo "请安装 iperf3: sudo apt install iperf3"
-        exit 1
-    fi
-    echo "使用流量工具: $tool"
+    echo "NetPredictor 因果网络模拟器"
+    echo "接口: $INTERFACE"
 
     # 验证场景
     case "$SCENARIO" in
@@ -614,7 +624,7 @@ main() {
     if [ "$SCENARIO" = "markov" ]; then
         run_markov_causal_scenario "$DURATION" "$MARKOV_INTENSITY"
     else
-        run_predefined_scenario "$tool"
+        run_predefined_scenario
     fi
 }
 

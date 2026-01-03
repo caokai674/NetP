@@ -304,6 +304,8 @@ update_causal_load() {
     # 边界保护
     [ $CAUSAL_CURRENT_LOAD -lt 10 ] && CAUSAL_CURRENT_LOAD=10
     [ $CAUSAL_CURRENT_LOAD -gt 500 ] && CAUSAL_CURRENT_LOAD=500
+    
+    return 0
 }
 
 # =============================================================================
@@ -313,18 +315,15 @@ update_causal_markov_engine() {
     local now_ms=$(($(date +%s%N) / 1000000))
     local elapsed_ms=$((now_ms - CAUSAL_MARKOV_STATE_START_MS))
 
-    local state_changed=0
-
     # 检查是否需要状态转移
     if [ $elapsed_ms -ge $CAUSAL_MARKOV_STATE_DURATION_MS ]; then
         do_causal_state_transition > /dev/null
-        state_changed=1
     fi
 
     # 更新当前负载值
     update_causal_load
 
-    return $state_changed
+    return 0
 }
 
 # =============================================================================
