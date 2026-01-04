@@ -49,7 +49,6 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/netsim/config.sh"
 source "$SCRIPT_DIR/netsim/queue.sh"
 source "$SCRIPT_DIR/netsim/causal_scenarios.sh"
-source "$SCRIPT_DIR/netsim/ifb.sh"
 
 # =============================================================================
 # 参数解析
@@ -106,22 +105,13 @@ show_causal_status() {
     local elapsed="$6"
     local remaining="$7"
 
-    # 获取队列统计（上行 + 下行）
-    local egress_stats ingress_stats
+    # 获取队列统计（仅上行）
+    local egress_stats
     egress_stats=$(get_queue_stats "$INTERFACE")
-    ingress_stats=$(get_ifb_queue_stats 2>/dev/null || echo "0:0:0:0")
     
     # 解析统计数据
-    local eg_bytes eg_pkts eg_drops eg_over
-    local in_bytes in_pkts in_drops in_over
-    IFS=':' read -r eg_bytes eg_pkts eg_drops eg_over <<< "$egress_stats"
-    IFS=':' read -r in_bytes in_pkts in_drops in_over <<< "$ingress_stats"
-    
-    # 合并统计
-    local backlog_bytes=$((eg_bytes + in_bytes))
-    local backlog_pkts=$((eg_pkts + in_pkts))
-    local drops=$((eg_drops + in_drops))
-    local overlimits=$((eg_over + in_over))
+    local backlog_bytes backlog_pkts drops overlimits
+    IFS=':' read -r backlog_bytes backlog_pkts drops overlimits <<< "$egress_stats"
 
     # 计算队列延迟
     local queue_delay_us
@@ -135,7 +125,7 @@ show_causal_status() {
     clear
 
     echo "╔══════════════════════════════════════════════════════════════════════╗"
-    echo "║         NetPredictor - 因果模式网络模拟器 [双向限速]                 ║"
+    echo "║         NetPredictor - 因果模式网络模拟器 [上行限速]                 ║"
     echo "╠══════════════════════════════════════════════════════════════════════╣"
     printf "║ 场景: %-20s  接口: %-30s ║\n" "$scenario" "$INTERFACE"
     printf "║ 时间: %3d秒 / %3d秒          剩余: %3d秒                            ║\n" "$elapsed" "$DURATION" "$remaining"
@@ -212,22 +202,13 @@ show_markov_causal_status() {
     local intensity="$9"
     local transition_count="${10}"
 
-    # 获取队列统计（上行 + 下行）
-    local egress_stats ingress_stats
+    # 获取队列统计（仅上行）
+    local egress_stats
     egress_stats=$(get_queue_stats "$INTERFACE")
-    ingress_stats=$(get_ifb_queue_stats 2>/dev/null || echo "0:0:0:0")
     
     # 解析统计数据
-    local eg_bytes eg_pkts eg_drops eg_over
-    local in_bytes in_pkts in_drops in_over
-    IFS=':' read -r eg_bytes eg_pkts eg_drops eg_over <<< "$egress_stats"
-    IFS=':' read -r in_bytes in_pkts in_drops in_over <<< "$ingress_stats"
-    
-    # 合并统计
-    local backlog_bytes=$((eg_bytes + in_bytes))
-    local backlog_pkts=$((eg_pkts + in_pkts))
-    local drops=$((eg_drops + in_drops))
-    local overlimits=$((eg_over + in_over))
+    local backlog_bytes backlog_pkts drops overlimits
+    IFS=':' read -r backlog_bytes backlog_pkts drops overlimits <<< "$egress_stats"
 
     # 计算有效瓶颈带宽
     local effective_bw=$((bottleneck_kbit * bw_factor / 100))
@@ -250,7 +231,7 @@ show_markov_causal_status() {
     clear
 
     echo "╔══════════════════════════════════════════════════════════════════════╗"
-    echo "║       NetPredictor - 因果马尔可夫模拟器 [双向限速]                   ║"
+    echo "║       NetPredictor - 因果马尔可夫模拟器 [上行限速]                   ║"
     echo "╠══════════════════════════════════════════════════════════════════════╣"
     printf "║ 激烈程度: %-3d    状态转移: %-4d 次    接口: %-10s             ║\n" "$intensity" "$transition_count" "$INTERFACE"
     printf "║ 时间: %3d秒 / %3d秒          剩余: %3d秒                            ║\n" "$elapsed" "$DURATION" "$remaining"
@@ -345,7 +326,7 @@ run_markov_causal_scenario() {
 
     echo "场景: 马尔可夫因果模拟 (激烈程度: $intensity)"
     echo "瓶颈带宽: ${DEFAULT_BOTTLENECK_KBIT} kbit/s"
-    echo "限速模式: 双向 (上行 + 下行)"
+    echo "限速模式: 仅上行 (egress)"
     echo ""
 
     # 设置上行限速（仅 egress）
@@ -394,7 +375,7 @@ run_markov_causal_scenario() {
         local load_info=$(get_causal_load_info)
         IFS=':' read -r current_load bw_factor <<< "$load_info"
 
-        # 动态调整带宽限制（上行 + 下行）
+        # 动态调整带宽限制（仅上行）
         local effective_bw=$DEFAULT_BOTTLENECK_KBIT
         if [ "$bw_factor" -ne 100 ]; then
             effective_bw=$((DEFAULT_BOTTLENECK_KBIT * bw_factor / 100))
@@ -553,15 +534,12 @@ cleanup_causal() {
     echo ""
     echo -e "${YELLOW}正在清理...${NC}"
 
-    # 获取最终统计（在清理前获取）
-    local egress_stats ingress_stats
+    # 获取最终统计（在清理前获取，仅上行）
+    local egress_stats
     egress_stats=$(get_queue_stats "$INTERFACE" 2>/dev/null || echo "0:0:0:0")
-    ingress_stats=$(get_ifb_queue_stats 2>/dev/null || echo "0:0:0:0")
     
-    local eg_drops in_drops
-    IFS=':' read -r _ _ eg_drops _ <<< "$egress_stats"
-    IFS=':' read -r _ _ in_drops _ <<< "$ingress_stats"
-    local final_drops=$((eg_drops + in_drops))
+    local final_drops
+    IFS=':' read -r _ _ final_drops _ <<< "$egress_stats"
 
     # 清理队列配置（仅上行）
     cleanup_queue "$INTERFACE"
@@ -572,8 +550,8 @@ cleanup_causal() {
     echo "════════════════════════════════════════════════════════════════"
     echo "  场景: $SCENARIO"
     echo "  接口: $INTERFACE"
-    echo "  限速模式: 双向 (上行 + 下行)"
-    echo "  总丢包: $final_drops 包 (上行: $eg_drops, 下行: $in_drops)"
+    echo "  限速模式: 仅上行 (egress)"
+    echo "  总丢包: $final_drops 包"
     echo ""
     echo "════════════════════════════════════════════════════════════════"
 }

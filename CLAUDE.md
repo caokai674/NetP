@@ -65,14 +65,13 @@ src/
     └── netpredictor            # 编译后的可执行文件
 
 scripts/
-├── netsim.sh                   # 网络模拟器主入口：高保真拥塞模拟
+├── netsim_causal.sh            # 网络模拟器主入口：高保真拥塞模拟
 └── netsim/                     # 模拟器子模块
+    ├── causal_markov_engine.sh # 因果马尔可夫引擎：网络状态演化建模
+    ├── causal_markov_states.sh # 因果马尔可夫状态：状态转移矩阵
+    ├── causal_scenarios.sh     # 因果场景定义：congestion/burst/wifi 等
     ├── config.sh               # 全局配置：颜色定义、临时文件管理
-    ├── dashboard.sh            # 模拟器实时仪表盘
-    ├── dynamics.sh             # 动态参数调整：平滑过渡
-    ├── models.sh               # 丢包模型：Gilbert-Elliot 突发丢包
-    ├── probe.sh                # 网络探测：RTT、抖动测量
-    └── scenarios.sh            # 测试场景定义：congestion/burst/wifi 等
+    └── queue.sh                # 队列管理：拥塞控制和流量整形
 ```
 
 ## 技术细节

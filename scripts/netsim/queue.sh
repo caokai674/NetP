@@ -134,6 +134,11 @@ setup_queue_htb() {
         
         echo "  上行限速: ${effective_rate} kbit/s (police)"
         echo "$Q_NAME:$effective_rate:$Q_BURST:$Q_LIMIT:$Q_TARGET:clsact" > "$CURRENT_CONFIG"
+        
+        # 可选：添加传播延迟
+        if [ "$prop_delay" -gt 0 ]; then
+            echo "提示: 传播延迟 ${prop_delay}ms 需要 IFB 支持，暂未启用" >&2
+        fi
     else
         # 标准模式：使用 HTB（无 clsact 冲突）
         # 清理旧配置
@@ -154,14 +159,14 @@ setup_queue_htb() {
             target "${Q_TARGET}ms" \
             interval 100ms \
             flows 1024
-    fi
 
-    # 可选：添加传播延迟
-    if [ "$prop_delay" -gt 0 ]; then
-        echo "提示: 传播延迟 ${prop_delay}ms 需要 IFB 支持，暂未启用" >&2
+        # 可选：添加传播延迟
+        if [ "$prop_delay" -gt 0 ]; then
+            echo "提示: 传播延迟 ${prop_delay}ms 需要 IFB 支持，暂未启用" >&2
+        fi
+        
+        echo "$Q_NAME:$effective_rate:$Q_BURST:$Q_LIMIT:$Q_TARGET" > "$CURRENT_CONFIG"
     fi
-
-    echo "$Q_NAME:$effective_rate:$Q_BURST:$Q_LIMIT:$Q_TARGET" > "$CURRENT_CONFIG"
 }
 
 # =============================================================================
@@ -282,12 +287,23 @@ adjust_bandwidth() {
         # 先删除旧的，再添加新的（police 不支持 change 操作）
         tc filter del dev "$iface" egress prio 65535 2>/dev/null || true
         
+        # 从配置文件读取 burst 值（如果存在）
+        local burst_bytes=1600
+        if [ -f "$CURRENT_CONFIG" ]; then
+            local saved_burst
+            saved_burst=$(awk -F: '{print $3}' "$CURRENT_CONFIG" 2>/dev/null)
+            if [ -n "$saved_burst" ] && [ "$saved_burst" -gt 0 ] 2>/dev/null; then
+                burst_bytes=$((saved_burst * 1024))
+                [ "$burst_bytes" -lt 1600 ] && burst_bytes=1600
+            fi
+        fi
+        
         # 重新添加 police filter
         tc filter add dev "$iface" egress prio 65535 protocol all matchall \
-            action police rate "${effective_rate}kbit" burst 1600 \
+            action police rate "${effective_rate}kbit" burst "${burst_bytes}" \
             conform-exceed pass/drop 2>/dev/null || true
         
-        # 更新配置文件
+        # 更新配置文件中的速率
         if [ -f "$CURRENT_CONFIG" ]; then
             local old_config
             old_config=$(cat "$CURRENT_CONFIG")
