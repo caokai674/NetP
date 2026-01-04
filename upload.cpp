@@ -26,14 +26,15 @@
 constexpr const char* DEFAULT_TARGET   = "154.9.26.148";
 constexpr int         DEFAULT_DURATION = 6000;
 constexpr int         DEFAULT_PARALLEL = 4;
+constexpr const char* DEFAULT_BANDWIDTH = "5M";  // 5Mbit/s 速率限制
 
-void print_banner(const char* target, int duration, int parallel) {
+void print_banner(const char* target, int duration, int parallel, const char* bandwidth) {
     printf("\n");
     printf("===================================================================\n");
-    printf("  Upload Bandwidth Test (Full Speed)\n");
+    printf("  Upload Bandwidth Test (Rate Limited)\n");
     printf("===================================================================\n");
     printf("  Target:   %s\n", target);
-    printf("  Bandwidth: Unlimited\n");
+    printf("  Bandwidth: %sbit/s\n", bandwidth);
     printf("  Duration: %d seconds\n", duration);
     printf("  Parallel: %d streams\n", parallel);
     printf("\n");
@@ -43,12 +44,12 @@ void print_banner(const char* target, int duration, int parallel) {
 
 #ifdef _WIN32
 // Windows: use CreateProcess
-int run_iperf3(const char* target, int duration, int parallel) {
+int run_iperf3(const char* target, int duration, int parallel, const char* bandwidth) {
     // Build command line
     char cmdline[512];
     snprintf(cmdline, sizeof(cmdline), 
-             "iperf3.exe -4 -c %s -t %d -P %d",
-             target, duration, parallel);
+             "iperf3.exe -4 -c %s -t %d -P %d -b %s",
+             target, duration, parallel, bandwidth);
     
     STARTUPINFOA si = { sizeof(si) };
     PROCESS_INFORMATION pi = {};
@@ -86,7 +87,7 @@ int run_iperf3(const char* target, int duration, int parallel) {
 
 #else
 // Linux/macOS: use fork + exec
-int run_iperf3(const char* target, int duration, int parallel) {
+int run_iperf3(const char* target, int duration, int parallel, const char* bandwidth) {
     char duration_str[32];
     char parallel_str[32];
     snprintf(duration_str, sizeof(duration_str), "%d", duration);
@@ -104,7 +105,8 @@ int run_iperf3(const char* target, int duration, int parallel) {
         execlp("iperf3", "iperf3", 
                "-4", "-c", target, 
                "-t", duration_str, 
-               "-P", parallel_str, 
+               "-P", parallel_str,
+               "-b", bandwidth,
                nullptr);
         // exec failed
         perror("Cannot execute iperf3");
@@ -163,10 +165,10 @@ int main(int argc, char* argv[]) {
     }
     
     // Print banner
-    print_banner(target, duration, parallel);
+    print_banner(target, duration, parallel, DEFAULT_BANDWIDTH);
     
     // Run iperf3
-    int exit_code = run_iperf3(target, duration, parallel);
+    int exit_code = run_iperf3(target, duration, parallel, DEFAULT_BANDWIDTH);
     
     // Print result
     print_result(exit_code);

@@ -335,7 +335,7 @@ struct report_ctx {
 #define CTRL_SMOOTH_ALPHA_DOWN 25   /* α = 25/256 ≈ 0.1，风险下降时 */
 
 /* 死区阈值：低于此风险值不执行任何干预 */
-#define CTRL_DEAD_ZONE         20
+#define CTRL_DEAD_ZONE         30
 
 /* 最大克隆概率（百分比）*/
 #define CTRL_MAX_CLONE_PROB    80

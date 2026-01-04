@@ -217,11 +217,11 @@ clean:
 	@echo "[CLEAN] Removing build artifacts..."
 
 	# 删除编译产物
-	rm -f $(BPF_OBJ) $(USER_BIN) $(UPLOAD_BIN)
+	rm -f $(BPF_OBJ) $(USER_BIN)
 
-	# 提示vmlinux.h被保留
-	# 因为生成vmlinux.h比较耗时
-	@echo "Note: vmlinux.h is preserved. Use 'make cleanall' to remove it."
+	# 提示vmlinux.h和upload被保留
+	# 因为生成vmlinux.h比较耗时，upload是独立工具
+	@echo "Note: vmlinux.h and upload are preserved. Use 'make cleanall' to remove them."
 
 # ==============================================================================
 # 目标: cleanall
@@ -229,7 +229,7 @@ clean:
 # ==============================================================================
 
 cleanall: clean
-	rm -f $(VMLINUX)
+	rm -f $(VMLINUX) $(UPLOAD_BIN)
 
 # ==============================================================================
 # 目标: vmlinux
