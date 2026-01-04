@@ -114,7 +114,7 @@ VMLINUX := src/bpf/vmlinux.h     # 内核类型定义头文件
 # .PHONY告诉make这些不是真实的文件名
 # ==============================================================================
 
-.PHONY: all clean vmlinux help run upload
+.PHONY: all clean vmlinux help run
 
 # ==============================================================================
 # 默认目标: all
@@ -202,8 +202,6 @@ $(USER_BIN): src/cpp/main.cpp src/cpp/TinyNN.h src/common.h
 # 目标: upload
 # 编译上行流量测试工具 (跨平台)
 # ==============================================================================
-
-upload: $(UPLOAD_BIN)
 
 $(UPLOAD_BIN): upload.cpp
 	@echo "[C++] Compiling upload tool..."
