@@ -190,6 +190,15 @@ struct flow_ctx {
      */
     unsigned int ultra_slow_ema; /* 超慢线 EMA - 长期基准 */
 
+    /* D5/D6 平滑状态
+     *
+     * 为保持与其他特征（D0-D4）的一致性，D5 和 D6 也需要 EMA 平滑：
+     *   - rtt_min_ema：对 TCP rtt_min 做慢线平滑，使排队深度计算稳定
+     *   - osc_ema：对震荡指数结果做中线平滑，避免乘积运算放大噪声
+     */
+    unsigned int rtt_min_ema;   /* rtt_min 的 EMA（α=0.01）*/
+    int osc_ema;                /* 震荡指数的 EMA（α=0.1）*/
+
     /* 动力学状态 */
     int last_velocity;          /* 上一次的速度值（用于计算加速度）*/
 
@@ -320,8 +329,10 @@ struct report_ctx {
  * 借鉴控制理论中的 PID 控制器设计思想。
  * -------------------------------------------------------------------------- */
 
-/* EWMA 平滑因子：决定系统"惯性"，值越小惯性越大 */
-#define CTRL_SMOOTH_ALPHA      25   /* α = 25/256 ≈ 0.1，90% 沿用旧值 */
+/* EWMA 平滑因子：非对称设计，上升快、下降慢
+ * 上升时快速响应拥塞信号，下降时缓慢解除警报避免震荡 */
+#define CTRL_SMOOTH_ALPHA_UP   51   /* α = 51/256 ≈ 0.2，风险上升时 */
+#define CTRL_SMOOTH_ALPHA_DOWN 25   /* α = 25/256 ≈ 0.1，风险下降时 */
 
 /* 死区阈值：低于此风险值不执行任何干预 */
 #define CTRL_DEAD_ZONE         20
@@ -373,11 +384,15 @@ struct report_ctx {
  * 判定条件：同时满足"无丢包 + 微小抖动 + 稳态趋势"时视为安全。
  * -------------------------------------------------------------------------- */
 
-/* 安全偏差阈值（微秒）：|Fast - Mid| < 此值视为无突变 */
-#define SAFE_DEVIATION_THRESHOLD_US  200
+/* 安全偏差阈值（百分比）：|Fast - Mid| / Slow < 此值视为无突变
+ * 使用相对百分比而非绝对值，适应不同延迟量级的网络：
+ *   - 低延迟（1ms）：10% = 100μs 容忍
+ *   - 高延迟（300ms）：10% = 30ms 容忍
+ */
+#define SAFE_DEVIATION_THRESHOLD_PCT  10
 
-/* 安全速度阈值（百分比）：|Velocity| < 此值视为稳态 */
-#define SAFE_VELOCITY_THRESHOLD_PCT  5
+/* 安全速度阈值（百分比）：|Velocity| / Slow < 此值视为稳态 */
+#define SAFE_VELOCITY_THRESHOLD_PCT  8
 
 /* 门控统计索引（用于 stats_map）*/
 #define STAT_GATING_FAST_PATH  20   /* 走机械快速路径的包数 */
@@ -405,8 +420,8 @@ struct report_ctx {
  * -------------------------------------------------------------------------- */
 
 /* UDP 门控专用阈值 */
-#define UDP_PROBE_LOW_THRESHOLD     15              /* 拥塞指数阈值（比死区 20 更保守）*/
-#define UDP_CONFIDENCE_THRESHOLD    60              /* 探测置信度阈值（百分比）*/
+#define UDP_PROBE_LOW_THRESHOLD     20              /* 拥塞指数阈值（与死区一致）*/
+#define UDP_CONFIDENCE_THRESHOLD    50              /* 探测置信度阈值（百分比）*/
 #define UDP_PROBE_FRESHNESS_NS      1000000000ULL   /* 探测新鲜度阈值（1 秒）*/
 
 /* UDP 门控统计索引 */

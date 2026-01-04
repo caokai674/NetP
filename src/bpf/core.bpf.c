@@ -949,6 +949,8 @@ int net_predictor(struct __sk_buff *skb) {
         ctx->mid_ema = init_val;
         ctx->slow_ema = init_val;
         ctx->ultra_slow_ema = init_val;  /* 超慢线与其他 EMA 同步初始化 */
+        ctx->rtt_min_ema = 0;            /* rtt_min EMA 初始化为 0，首次获取时设置 */
+        ctx->osc_ema = 0;                /* 震荡指数 EMA 初始化为 0 */
         ctx->last_velocity = 0;
         ctx->init_done = 1;
 
@@ -1035,7 +1037,7 @@ int net_predictor(struct __sk_buff *skb) {
      *
      * TCP 门控条件（同时满足以下三个条件时判定为安全）：
      *   1. 无历史丢包：TCP 协议栈未确认任何重传
-     *   2. 微小抖动：|突变强度| < 200μs
+     *   2. 微小抖动：小于10%
      *   3. 稳态趋势：|速度| < 5%
      *
      * UDP 门控条件（需要同时满足六个条件）：
@@ -1051,9 +1053,18 @@ int net_predictor(struct __sk_buff *skb) {
     int use_fast_path = 0;
     int is_fast_path_flag = 0;
 
-    /* 通用条件计算（TCP/UDP 共用）*/
+    /* 通用条件计算（TCP/UDP 共用）
+     *
+     * 使用相对百分比而非绝对值，适应不同延迟量级的网络：
+     *   - 低延迟网络（1ms RTT）：15% = 150μs 容忍
+     *   - 高延迟网络（300ms RTT）：15% = 45ms 容忍
+     */
     int abs_deviation = deviation > 0 ? deviation : -deviation;
-    int small_deviation = (abs_deviation < (SAFE_DEVIATION_THRESHOLD_US << 8));
+    int small_deviation = 0;
+    if (ctx->slow_ema > 0) {
+        /* 抖动相对于基线的百分比：|deviation| * 100 < slow_ema * threshold_pct */
+        small_deviation = ((u64)abs_deviation * 100 < (u64)ctx->slow_ema * SAFE_DEVIATION_THRESHOLD_PCT);
+    }
 
     int abs_velocity = velocity > 0 ? velocity : -velocity;
     int stable_trend = 0;
@@ -1191,24 +1202,19 @@ int net_predictor(struct __sk_buff *skb) {
         input[4] = sign * (int)(((u64)abs_drift << UNIFIED_SCALE_BITS) / (u32)ultra_base);
     }
 
-    /* Input[5]: 排队深度
+    /* Input[5]: 排队深度（EMA 平滑版）
      *
      * 计算真实的排队等待时间，这是拥塞的直接物理量。
      *
-     * 原理：总延迟 = 传播延迟 + 排队延迟
-     *       rtt_min ≈ 传播延迟（物理最小值）
-     *       srtt - rtt_min ≈ 排队延迟
+     * 设计一致性：
+     *   - D0-D4 都基于 EMA 平滑值，D5 也应如此
+     *   - 使用 rtt_min_ema 代替瞬时 rtt_min，避免剧烈波动
+     *   - 公式：queue_depth = (slow_ema - rtt_min_ema) / rtt_min_ema
      *
-     * TCP模式：使用内核维护的rtt_min（需重新获取btsk指针）
-     * UDP模式：使用探测基线baseline_rtt_us作为rtt_min替代
-     *
-     * 缩放调整：使用 << 5（×32）而非 << 8（×256）
-     *   - 排队比例可能很大（10x-100x），×256 容易钳位
-     *   - ×32 使得 128 倍排队比例 → 4096 → 归一化后 16
+     * TCP模式：更新 rtt_min_ema，计算排队深度
+     * UDP模式：使用探测基线作为 rtt_min 的替代
      */
     {
-        #define QUEUE_SCALE_BITS 5  /* 排队深度缩放因子 */
-
         if (is_tcp) {
             /* 重新获取 TCP sock 指针（原 btsk 已离开作用域）*/
             struct bpf_tcp_sock *btsk_q = NULL;
@@ -1219,9 +1225,24 @@ int net_predictor(struct __sk_buff *skb) {
 
             if (btsk_q) {
                 u32 rtt_min = btsk_q->rtt_min;
-                u32 srtt = btsk_q->srtt_us;
-                if (rtt_min > 0 && srtt >= rtt_min) {
-                    input[5] = (int)(((u64)(srtt - rtt_min) << QUEUE_SCALE_BITS) / rtt_min);
+
+                /* 更新 rtt_min_ema（使用慢线 α=0.01 ≈ 3/256）*/
+                if (ctx->rtt_min_ema == 0 && rtt_min > 0) {
+                    /* 首次初始化：直接使用当前值（×256 转为定点数）*/
+                    ctx->rtt_min_ema = rtt_min << 8;
+                } else if (rtt_min > 0) {
+                    /* EMA 更新：new = α×raw + (1-α)×old */
+                    u32 raw_fixed = rtt_min << 8;
+                    ctx->rtt_min_ema = (3 * raw_fixed + 253 * ctx->rtt_min_ema) >> 8;
+                }
+
+                /* 计算排队深度：(slow_ema - rtt_min_ema) / rtt_min_ema
+                 * 注意：eBPF 不支持有符号除法，需要用无符号运算
+                 * 这里 queue >= 0（已检查 slow_ema >= rtt_min_ema）
+                 */
+                if (ctx->rtt_min_ema > 0 && ctx->slow_ema >= ctx->rtt_min_ema) {
+                    u64 queue = (u64)ctx->slow_ema - (u64)ctx->rtt_min_ema;
+                    input[5] = (int)((queue << UNIFIED_SCALE_BITS) / (u64)ctx->rtt_min_ema);
                 } else {
                     input[5] = 0;
                 }
@@ -1229,15 +1250,17 @@ int net_predictor(struct __sk_buff *skb) {
                 input[5] = 0;
             }
         } else {
-            /* UDP: 使用探测基线 */
+            /* UDP: 使用探测基线作为 rtt_min 的替代 */
             u32 probe_key = 0;
             struct probe_ctx *probe = bpf_map_lookup_elem(&probe_map, &probe_key);
             if (probe && probe->baseline_rtt_us > 0) {
-                /* 单位转换：slow_ema 是定点数（×256），需右移8位转为原始微秒 */
-                int slow_us = (int)(ctx->slow_ema >> 8);
-                int queue = slow_us - (int)probe->baseline_rtt_us;
-                if (queue > 0) {
-                    input[5] = (int)(((u64)queue << QUEUE_SCALE_BITS) / probe->baseline_rtt_us);
+                /* baseline_rtt_us 已经是稳定值，直接使用
+                 * 注意：eBPF 不支持有符号除法，用无符号运算
+                 */
+                u32 baseline_fixed = probe->baseline_rtt_us << 8;
+                if (ctx->slow_ema >= baseline_fixed) {
+                    u64 queue = (u64)ctx->slow_ema - (u64)baseline_fixed;
+                    input[5] = (int)((queue << UNIFIED_SCALE_BITS) / (u64)baseline_fixed);
                 } else {
                     input[5] = 0;
                 }
@@ -1247,27 +1270,23 @@ int net_predictor(struct __sk_buff *skb) {
         }
     }
 
-    /* Input[6]: 震荡指数
+    /* Input[6]: 震荡指数（EMA 平滑版）
      *
      * 利用EMA的相位滞后特性检测周期性震荡。
      *
-     * 原理：对于周期信号，不同时间常数的EMA有不同的相位滞后。
-     *       (fast-mid) 和 (mid-slow) 在周期震荡时会出现异号情况。
+     * 设计一致性：
+     *   - 乘积运算会放大噪声，需要对结果做 EMA 平滑
+     *   - 使用中线 α=0.1（26/256）平滑，既有响应速度又能滤除抖动
      *
      * 物理意义：
      *   正值 → 周期震荡（可预测）
      *   负值 → 单调趋势（上升或下降）
      *   约零 → 稳态
      *
-     * 公式：oscillation = -(fast-mid) × (mid-slow) / slow²
-     *
-     * 缩放调整：使用 << 6（×64）而非 << 10（×1024）
-     *   - 乘积结果可能很大，×1024 容易钳位
-     *   - ×64 提供足够的灵敏度同时避免溢出
+     * 公式：osc_instant = -(fast-mid) × (mid-slow) / slow²
+     *       osc_ema = 0.1 × osc_instant + 0.9 × osc_ema
      */
     {
-        #define OSC_SCALE_BITS 6  /* 震荡指数缩放因子 */
-
         s64 f_m = (s64)ctx->fast_ema - (s64)ctx->mid_ema;
         s64 m_s = (s64)ctx->mid_ema - (s64)ctx->slow_ema;
         s64 product = f_m * m_s;
@@ -1277,15 +1296,17 @@ int net_predictor(struct __sk_buff *skb) {
         /* 数值稳定性保护：低延迟网络中 slow_ema 可能很小 */
         if (divisor < 256) divisor = 256;  /* 最小分母，防止结果爆炸 */
 
-        /* eBPF 不支持有符号除法，需要转换为无符号运算
-         * 负号使震荡时为正值
-         */
+        /* eBPF 不支持有符号除法，需要转换为无符号运算 */
         s64 neg_product = -product;
         int osc_sign = (neg_product >= 0) ? 1 : -1;
         u64 abs_product = (neg_product >= 0) ? (u64)neg_product : (u64)(-neg_product);
-        u64 scaled = abs_product << OSC_SCALE_BITS;
+        u64 scaled = abs_product << UNIFIED_SCALE_BITS;  /* 使用统一缩放因子 */
         u64 abs_result = scaled / (u64)divisor;
-        input[6] = osc_sign * (int)abs_result;
+        int osc_instant = osc_sign * (int)abs_result;
+
+        /* EMA 平滑：α=0.1 ≈ 26/256，避免乘积运算放大噪声 */
+        ctx->osc_ema = (26 * osc_instant + 230 * ctx->osc_ema) >> 8;
+        input[6] = ctx->osc_ema;
     }
 
     /* 特征钳位：防止极端值导致溢出 */
@@ -1326,10 +1347,11 @@ int net_predictor(struct __sk_buff *skb) {
      * 借鉴控制理论中的 PID 控制器设计思想。
      */
 
-    /* EWMA 低通滤波：平滑 AI 输出，消除高频抖动 */
+    /* 非对称 EWMA 低通滤波：上升快、下降慢
+     * 快速响应拥塞信号，缓慢解除警报避免震荡 */
     int inst_risk = output;
-    int smooth_risk = (CTRL_SMOOTH_ALPHA * inst_risk +
-                      (256 - CTRL_SMOOTH_ALPHA) * ctx->smooth_risk) >> 8;
+    int alpha = (inst_risk > ctx->smooth_risk) ? CTRL_SMOOTH_ALPHA_UP : CTRL_SMOOTH_ALPHA_DOWN;
+    int smooth_risk = (alpha * inst_risk + (256 - alpha) * ctx->smooth_risk) >> 8;
     ctx->smooth_risk = smooth_risk;
 
     /* 死区滤波：低于阈值时不干预，保护 TCP 自然收敛 */
