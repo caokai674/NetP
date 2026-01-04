@@ -3,3 +3,4 @@ netpredictor
 upload
 src/bpf/core.bpf.o
 test.bin
+text.bin
