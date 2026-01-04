@@ -93,24 +93,47 @@ setup_queue_htb() {
     fi
 
     if [ "$has_clsact" = true ]; then
-        # 兼容模式：使用 netem rate 限速（不破坏 clsact）
-        # netem 可以挂载在 clsact 的 egress 方向
-        # 先删除可能存在的旧 netem
-        tc qdisc del dev "$iface" root netem 2>/dev/null || true
+        # =========================================================================
+        # clsact 兼容模式 - 与 NetPredictor BPF 程序共存
+        # =========================================================================
+        #
+        # 问题背景：
+        #   NetPredictor 使用 clsact egress 挂载 BPF 程序进行数据包监控。
+        #   需要在不破坏 BPF 监控的前提下实现 egress 限速。
+        #
+        # 解决方案：
+        #   使用 police action 进行限速，关键配置：
+        #     1. prio 65535（最低优先级）：确保 BPF 程序先处理数据包
+        #     2. conform-exceed pass/drop：符合速率的包通过，超出的包丢弃
+        #     3. action continue：让数据包继续经过后续处理
+        #
+        # =========================================================================
         
-        # 使用 tc filter + netem 在 clsact egress 上限速
-        # 注意：这种方式限速精度略低于 htb，但能与 BPF 共存
-        tc filter del dev "$iface" egress prio 100 2>/dev/null || true
+        echo "  [clsact 兼容模式] 检测到 NetPredictor BPF 程序"
+        echo "  使用 police action 进行 egress 限速（prio 65535，BPF 优先）"
         
-        # 添加 netem qdisc 作为 clsact 的子 qdisc（通过 filter）
-        # 使用 matchall + action police 做限速
-        tc filter add dev "$iface" egress prio 100 protocol all matchall \
-            action police rate "${effective_rate}kbit" burst "${Q_BURST}kb" \
-            conform-exceed drop/pipe 2>/dev/null || {
-            echo "  警告: 无法在 clsact 上添加限速，尝试备用方案..."
-            # 备用方案：直接用 netem rate（会影响所有流量）
-            tc qdisc add dev "$iface" root netem rate "${effective_rate}kbit" limit "$Q_LIMIT" 2>/dev/null || true
+        # 保存配置信息供后续使用
+        CLSACT_COMPAT_MODE=true
+        export CLSACT_COMPAT_MODE
+        
+        # 清理旧的 police filter
+        tc filter del dev "$iface" egress prio 65535 2>/dev/null || true
+        
+        # 计算 burst 大小（至少要能容纳一个 MTU）
+        local burst_bytes=$((Q_BURST * 1024))
+        [ "$burst_bytes" -lt 1600 ] && burst_bytes=1600
+        
+        # 添加 police filter 进行限速
+        # - prio 65535：最低优先级，确保 BPF 程序（通常 prio 1）先处理
+        # - conform-exceed pass/drop：符合速率通过，超出丢弃
+        tc filter add dev "$iface" egress prio 65535 protocol all matchall \
+            action police rate "${effective_rate}kbit" burst "${burst_bytes}" \
+            conform-exceed pass/drop 2>/dev/null || {
+            echo "  警告: 无法添加 police filter，egress 将不受限速"
         }
+        
+        echo "  上行限速: ${effective_rate} kbit/s (police)"
+        echo "$Q_NAME:$effective_rate:$Q_BURST:$Q_LIMIT:$Q_TARGET:clsact" > "$CURRENT_CONFIG"
     else
         # 标准模式：使用 HTB（无 clsact 冲突）
         # 清理旧配置
@@ -255,11 +278,23 @@ adjust_bandwidth() {
 
     # 检查是否使用 clsact 兼容模式
     if tc qdisc show dev "$iface" 2>/dev/null | grep -q "clsact"; then
-        # clsact 模式：更新 police filter
-        tc filter del dev "$iface" egress prio 100 2>/dev/null || true
-        tc filter add dev "$iface" egress prio 100 protocol all matchall \
-            action police rate "${effective_rate}kbit" burst 16kb \
-            conform-exceed drop/pipe 2>/dev/null || true
+        # clsact 兼容模式：更新 police filter 的速率
+        # 先删除旧的，再添加新的（police 不支持 change 操作）
+        tc filter del dev "$iface" egress prio 65535 2>/dev/null || true
+        
+        # 重新添加 police filter
+        tc filter add dev "$iface" egress prio 65535 protocol all matchall \
+            action police rate "${effective_rate}kbit" burst 1600 \
+            conform-exceed pass/drop 2>/dev/null || true
+        
+        # 更新配置文件
+        if [ -f "$CURRENT_CONFIG" ]; then
+            local old_config
+            old_config=$(cat "$CURRENT_CONFIG")
+            local new_config
+            new_config=$(echo "$old_config" | awk -F: -v rate="$effective_rate" 'BEGIN{OFS=":"} {$2=rate; print}')
+            echo "$new_config" > "$CURRENT_CONFIG"
+        fi
     else
         # HTB 模式：直接修改 class 的 rate
         tc class change dev "$iface" parent 1: classid 1:10 htb \
@@ -279,15 +314,35 @@ adjust_bandwidth() {
 # =============================================================================
 get_queue_stats() {
     local iface="$1"
-
-    # 解析 tc -s qdisc show 输出
-    local stats
-    stats=$(tc -s qdisc show dev "$iface" 2>/dev/null | grep -A2 "qdisc")
-
+    
     local backlog_bytes=0
     local backlog_packets=0
     local drops=0
     local overlimits=0
+    
+    # 检查是否使用 clsact 兼容模式
+    if tc qdisc show dev "$iface" 2>/dev/null | grep -q "clsact"; then
+        # clsact 兼容模式：从 police filter 获取统计
+        # tc -s filter show 会显示 police action 的统计
+        local filter_stats
+        filter_stats=$(tc -s filter show dev "$iface" egress prio 65535 2>/dev/null)
+        
+        # police 统计格式: "police ... used_sobytes X used_packets Y dropped Z"
+        if echo "$filter_stats" | grep -q "dropped"; then
+            drops=$(echo "$filter_stats" | sed -n 's/.*dropped \([0-9]*\).*/\1/p' | head -1)
+        fi
+        if echo "$filter_stats" | grep -q "overlimits"; then
+            overlimits=$(echo "$filter_stats" | sed -n 's/.*overlimits \([0-9]*\).*/\1/p' | head -1)
+        fi
+        
+        # police 没有 backlog 概念，返回 0
+        echo "0:0:${drops:-0}:${overlimits:-0}"
+        return
+    fi
+
+    # 标准 HTB 模式：解析 tc -s qdisc show 输出
+    local stats
+    stats=$(tc -s qdisc show dev "$iface" 2>/dev/null | grep -A2 "qdisc")
 
     # 提取 backlog（使用 sed 替代 grep -oP 以兼容 Alpine/BSD）
     if echo "$stats" | grep -q "backlog"; then
@@ -372,6 +427,18 @@ setup_international() {
 # =============================================================================
 cleanup_queue() {
     local iface="$1"
-    tc qdisc del dev "$iface" root 2>/dev/null || true
-    tc qdisc del dev "$iface" ingress 2>/dev/null || true
+    
+    # 检查是否使用 clsact 兼容模式
+    if tc qdisc show dev "$iface" 2>/dev/null | grep -q "clsact"; then
+        # clsact 兼容模式：
+        # - 删除 police filter（prio 65535）
+        # - 不删除 clsact（保护 BPF 程序）
+        tc filter del dev "$iface" egress prio 65535 2>/dev/null || true
+        
+        echo "  [clsact 兼容模式] 已清理 police filter，clsact qdisc 保持不变"
+    else
+        # 标准 HTB 模式：正常清理
+        tc qdisc del dev "$iface" root 2>/dev/null || true
+        tc qdisc del dev "$iface" ingress 2>/dev/null || true
+    fi
 }

@@ -89,11 +89,12 @@ setup_ifb_ingress() {
         has_clsact=true
         ingress_parent="ffff:fff2"  # clsact ingress 的 parent handle
         echo "  检测到 clsact qdisc，将使用 clsact ingress"
+        echo "  [安全] 保持 clsact qdisc 不变，以保护 NetPredictor BPF 程序"
     else
         # 没有 clsact，添加独立的 ingress qdisc
-        # 先彻底清理
+        # 清理可能存在的旧 ingress qdisc
+        # 注意：不要删除 clsact，它可能正在被其他程序使用！
         tc qdisc del dev "$iface" ingress 2>/dev/null || true
-        tc qdisc del dev "$iface" clsact 2>/dev/null || true
         sleep 0.2
         
         tc qdisc add dev "$iface" handle ffff: ingress 2>&1 || {

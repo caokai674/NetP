@@ -348,18 +348,15 @@ run_markov_causal_scenario() {
     echo "限速模式: 双向 (上行 + 下行)"
     echo ""
 
-    # 同时设置上行和下行限速
-    # 使用与上行相同的配置参数确保对称
+    # 设置上行限速（仅 egress）
     parse_queue_config "$QUEUE_WIFI_CONGESTED"
     echo "正在配置队列..."
-    echo "  上行: tc htb (出站流量)"
+    echo "  上行: tc htb/police (出站流量)"
     setup_queue_htb "$INTERFACE" "$QUEUE_WIFI_CONGESTED"
-    echo "  下行: IFB (入站流量)"
-    setup_ifb_ingress "$INTERFACE" "$Q_RATE" "$Q_BURST" "$Q_LIMIT" "$Q_TARGET"
 
     echo ""
     echo -e "${CYAN}════════════════════════════════════════════════════════════════${NC}"
-    echo -e "${CYAN}  已接管 $INTERFACE 的所有流量（上行 + 下行）${NC}"
+    echo -e "${CYAN}  已接管 $INTERFACE 的上行流量${NC}"
     echo -e "${CYAN}  请自行产生网络流量（浏览网页、下载/上传文件、看视频等）${NC}"
     echo -e "${CYAN}════════════════════════════════════════════════════════════════${NC}"
     echo ""
@@ -404,7 +401,6 @@ run_markov_causal_scenario() {
         fi
 
         adjust_bandwidth "$INTERFACE" "$effective_bw"
-        adjust_ifb_bandwidth "$INTERFACE" "$effective_bw"
 
         # 显示状态
         show_markov_causal_status \
@@ -448,19 +444,17 @@ run_predefined_scenario() {
     echo "场景: $SCENARIO"
     echo "瓶颈带宽: ${bottleneck_kbit} kbit/s"
     echo "队列深度: $Q_LIMIT 包"
-    echo "限速模式: 双向 (上行 + 下行)"
+    echo "限速模式: 仅上行 (egress)"
     echo ""
 
-    # 同时设置上行和下行限速
+    # 设置上行限速（仅 egress）
     echo "正在配置队列..."
-    echo "  上行: tc htb (出站流量)"
+    echo "  上行: tc htb/police (出站流量)"
     setup_queue_htb "$INTERFACE" "$bottleneck_config"
-    echo "  下行: IFB (入站流量)"
-    setup_ifb_ingress "$INTERFACE" "$bottleneck_kbit" "$Q_BURST" "$Q_LIMIT" "$Q_TARGET"
 
     echo ""
     echo -e "${CYAN}════════════════════════════════════════════════════════════════${NC}"
-    echo -e "${CYAN}  已接管 $INTERFACE 的所有流量（上行 + 下行）${NC}"
+    echo -e "${CYAN}  已接管 $INTERFACE 的上行流量${NC}"
     echo -e "${CYAN}  请自行产生网络流量（浏览网页、下载/上传文件、看视频等）${NC}"
     echo -e "${CYAN}════════════════════════════════════════════════════════════════${NC}"
     echo ""
@@ -527,9 +521,8 @@ run_predefined_scenario() {
                 effective_bw=$((bottleneck_kbit * 100 / PHASE_LOAD))
             fi
 
-            # 同时调整上行和下行带宽
+            # 调整上行带宽
             adjust_bandwidth "$INTERFACE" "$effective_bw"
-            adjust_ifb_bandwidth "$INTERFACE" "$effective_bw"
         fi
 
         # 解析当前阶段用于显示
@@ -570,8 +563,7 @@ cleanup_causal() {
     IFS=':' read -r _ _ in_drops _ <<< "$ingress_stats"
     local final_drops=$((eg_drops + in_drops))
 
-    # 清理队列配置（上行 + 下行）
-    cleanup_ifb_ingress "$INTERFACE"
+    # 清理队列配置（仅上行）
     cleanup_queue "$INTERFACE"
 
     echo ""
