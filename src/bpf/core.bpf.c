@@ -1501,11 +1501,11 @@ data_report:
      * 调试统计：更新内核态混淆矩阵
      *
      * 只统计有明确真实标签的 TCP 样本（ground_truth != -1）
-     * 预测阈值：output >= 50 视为高风险预测
+     * 预测阈值：与实际动作执行一致，使用 smooth_risk >= CTRL_DEAD_ZONE
      * 无论快速路径还是慢速路径都会执行统计
      */
     if (is_tcp && ground_truth != -1) {
-        int predicted_high = (output >= 50);
+        int predicted_high = (ctx->smooth_risk >= CTRL_DEAD_ZONE);
         int actual_loss = (ground_truth == 1);
 
         if (predicted_high && actual_loss) {
