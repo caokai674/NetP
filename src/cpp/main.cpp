@@ -630,9 +630,10 @@ public:
      */
     void update_boost_factor(uint64_t tp, uint64_t fp, uint64_t fn) {
         /* 计算增量（最近一个周期的统计）*/
-        uint64_t delta_tp = tp - last_tp;
-        uint64_t delta_fp = fp - last_fp;
-        uint64_t delta_fn = fn - last_fn;
+        /* 检测计数器重置（重启/BPF 重新加载）：累积值变小说明被重置了 */
+        uint64_t delta_tp = (tp >= last_tp) ? (tp - last_tp) : tp;
+        uint64_t delta_fp = (fp >= last_fp) ? (fp - last_fp) : fp;
+        uint64_t delta_fn = (fn >= last_fn) ? (fn - last_fn) : fn;
 
         /* 更新快照 */
         last_tp = tp;
@@ -957,7 +958,11 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
             }
         } else {
             /* 风平浪静保护：正样本池为空时不训练负样本，防止学废 */
-            if (tcp_replay_buffer.positive_size() == 0) {
+            /* 根据协议类型检查对应的 buffer */
+            bool buffer_empty = (s->flow.proto == 6) ?
+                (tcp_replay_buffer.positive_size() == 0) :
+                (udp_replay_buffer.positive_size() == 0);
+            if (buffer_empty) {
                 return 0;
             }
             /* 基准负样本：1% 采样率，防止灾难性遗忘 */
