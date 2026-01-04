@@ -1563,9 +1563,9 @@ data_report:
             if (rate <= 0) rate = DEFAULT_SAMPLE_RATE;
             threshold = rate * 10;
         }
-        else if (output > 50) {
-            /* 困难负样本：AI 预测高危但实际安全 */
-            threshold = 200;       /* 20% */
+        else if (!is_fast_path_flag && ctx->smooth_risk >= CTRL_DEAD_ZONE) {
+            /* 困难负样本：慢速路径且实际触发了动作但无丢包 */
+            threshold = 50;        /* 5% */
         }
         else {
             /* 简单负样本 */

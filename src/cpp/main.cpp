@@ -601,7 +601,79 @@ class ReplayBuffer {
     size_t count = 0;                            /* 主缓冲区当前样本数 */
     size_t pos_count = 0;                        /* 丢包缓冲区当前样本数 */
 
+    /*
+     * 动态采样调整因子（基于模型性能指标）
+     *
+     * 使用增量计算而非累积值，反映最近一段时间的模型性能。
+     * 精确率低（误判多）→ boost_factor < 1.0 → 减少正样本采样
+     * 召回率低（漏报多）→ boost_factor > 1.0 → 增加正样本采样
+     */
+    float pos_boost_factor = 1.0f;               /* 正样本采样权重因子 */
+    uint64_t last_tp = 0, last_fp = 0, last_fn = 0;  /* 上次统计快照 */
+
 public:
+    /*
+     * update_boost_factor - 根据增量性能指标动态调整采样比例
+     *
+     * 参数：
+     *   tp, fp, fn: 累积的混淆矩阵值
+     *
+     * 使用增量计算：delta_xx = current_xx - last_xx
+     * 这样只反映最近 1 秒的模型表现，而非历史累积。
+     *
+     * 调整策略（基于 F1 分解）：
+     *   1. 数据不足时（增量 < 10）→ 保持当前策略
+     *   2. 精确率极低（< 5%）    → 优先降低敏感度
+     *   3. 召回率极低（< 30%）   → 优先提高敏感度
+     *   4. 精确率低（< 20%）     → 适度降低敏感度
+     *   5. 其他                  → 平衡
+     */
+    void update_boost_factor(uint64_t tp, uint64_t fp, uint64_t fn) {
+        /* 计算增量（最近一个周期的统计）*/
+        uint64_t delta_tp = tp - last_tp;
+        uint64_t delta_fp = fp - last_fp;
+        uint64_t delta_fn = fn - last_fn;
+
+        /* 更新快照 */
+        last_tp = tp;
+        last_fp = fp;
+        last_fn = fn;
+
+        /* 数据不足时保持当前策略（避免噪声干扰）*/
+        uint64_t total_predictions = delta_tp + delta_fp + delta_fn;
+        if (total_predictions < 10) {
+            return;
+        }
+
+        /* 计算增量精确率和召回率 */
+        float precision = (delta_tp + delta_fp > 0) ?
+            (float)delta_tp / (delta_tp + delta_fp) : 0.5f;
+        float recall = (delta_tp + delta_fn > 0) ?
+            (float)delta_tp / (delta_tp + delta_fn) : 0.5f;
+
+        /*
+         * 调整策略：
+         * 精确率优先原则 - 误判比漏报危害更大（会触发不必要的动作）
+         */
+        if (precision < 0.05f) {
+            /* 精确率极低：无论召回率如何，都要降低敏感度 */
+            pos_boost_factor = 0.3f;
+        } else if (precision < 0.20f) {
+            /* 精确率低：适度降低敏感度 */
+            pos_boost_factor = (recall < 0.30f) ? 0.8f : 0.5f;
+        } else if (recall < 0.30f) {
+            /* 召回率极低：提高敏感度 */
+            pos_boost_factor = 2.0f;
+        } else if (recall < 0.50f) {
+            /* 召回率低：适度提高敏感度 */
+            pos_boost_factor = 1.5f;
+        } else {
+            /* 相对平衡 */
+            pos_boost_factor = 1.0f;
+        }
+    }
+
+    float get_boost_factor() const { return pos_boost_factor; }
     /*
      * add - 添加样本到缓冲区
      *
@@ -666,7 +738,7 @@ public:
         std::vector<ReplaySample> result;
         if (count < batch_size) return result;
 
-        /* 自适应采样概率计算 */
+        /* 自适应采样概率计算（结合饱和度 + 性能指标动态调整）*/
         int sample_prob = 0;
         if (pos_count > 0) {
             /* 正样本池饱和度：反映近期丢包频率 */
@@ -677,9 +749,12 @@ public:
             constexpr float MIN_SCALE = 0.3f;   // 最低缩放因子（饱和度=0时）
             float base_prob = TARGET_RATIO * (MIN_SCALE + (1.0f - MIN_SCALE) * saturation);
 
-            /* 概率边界保护 */
-            constexpr int MIN_PROB = 5;   // 下限：保证正样本不被忽略
-            constexpr int MAX_PROB = 50;  // 上限：保证负样本学习机会
+            /* 应用动态 boost 因子（基于精确率/召回率）*/
+            base_prob *= pos_boost_factor;
+
+            /* 概率边界保护（boost 后仍需限制在合理范围）*/
+            constexpr int MIN_PROB = 3;   // 下限：允许更低以应对严重误判
+            constexpr int MAX_PROB = 60;  // 上限：允许更高以应对严重漏报
             sample_prob = std::clamp((int)(base_prob * 100.0f), MIN_PROB, MAX_PROB);
         }
 
@@ -881,6 +956,10 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
                 return 0;
             }
         } else {
+            /* 风平浪静保护：正样本池为空时不训练负样本，防止学废 */
+            if (tcp_replay_buffer.positive_size() == 0) {
+                return 0;
+            }
             /* 基准负样本：1% 采样率，防止灾难性遗忘 */
             if (rand() % 100 >= 1) {
                 return 0;
@@ -1568,6 +1647,25 @@ int main(int argc, char *argv[]) {
                 g_dashboard->adaptive_target_low_pct = static_cast<int>(low * 10000);
                 g_dashboard->adaptive_target_high_pct = static_cast<int>(high * 10000);
             }
+
+            /*
+             * 动态采样策略调整：基于模型性能指标
+             *
+             * 读取内核态混淆矩阵，计算精确率和召回率，
+             * 动态调整 ReplayBuffer 的正样本采样权重。
+             *
+             * 调整策略：
+             *   误判多（精确率低）→ 减少正样本训练，让模型学"正常"
+             *   漏报多（召回率低）→ 增加正样本训练，让模型学"异常"
+             */
+            uint64_t tp = 0, fp = 0, fn = 0;
+            key = STAT_DEBUG_TP; bpf_map_lookup_elem(stats_map_fd, &key, &tp);
+            key = STAT_DEBUG_FP; bpf_map_lookup_elem(stats_map_fd, &key, &fp);
+            key = STAT_DEBUG_FN; bpf_map_lookup_elem(stats_map_fd, &key, &fn);
+
+            /* 使用增量计算，只反映最近 1 秒的模型表现 */
+            tcp_replay_buffer.update_boost_factor(tp, fp, fn);
+            udp_replay_buffer.update_boost_factor(tp, fp, fn);
 
             last_adaptive_update_ns = now_ns;
         }

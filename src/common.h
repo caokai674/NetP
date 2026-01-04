@@ -389,10 +389,10 @@ struct report_ctx {
  *   - 低延迟（1ms）：10% = 100μs 容忍
  *   - 高延迟（300ms）：10% = 30ms 容忍
  */
-#define SAFE_DEVIATION_THRESHOLD_PCT  10
+#define SAFE_DEVIATION_THRESHOLD_PCT  20
 
 /* 安全速度阈值（百分比）：|Velocity| / Slow < 此值视为稳态 */
-#define SAFE_VELOCITY_THRESHOLD_PCT  8
+#define SAFE_VELOCITY_THRESHOLD_PCT  15
 
 /* 门控统计索引（用于 stats_map）*/
 #define STAT_GATING_FAST_PATH  20   /* 走机械快速路径的包数 */
