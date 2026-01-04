@@ -232,8 +232,8 @@ struct control_policy {
 #define DEFAULT_SAMPLE_RATE    5
 
 /* 热身期配置（收集初始训练样本）*/
-#define WARMUP_SAMPLE_RATE     50   /* 热身期采样率（更高以加速收集）*/
-#define WARMUP_TARGET_SAMPLES  300  /* 热身期目标样本数 */
+#define WARMUP_SAMPLE_RATE     25   /* 热身期采样率（更高以加速收集）*/
+#define WARMUP_TARGET_SAMPLES  1000  /* 热身期目标样本数 */
 
 /* --------------------------------------------------------------------------
  * 第七部分：上报速率限制与优先级分离

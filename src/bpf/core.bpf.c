@@ -403,7 +403,7 @@ static __always_inline int sigmoid_approx(int x) {
 }
 
 /*
- * update_stat - 原子更新统计计数器
+ * update_stat - 原子更新统计计数器（+1）
  * @idx: 统计项索引（参见 STAT_* 宏定义）
  *
  * 使用 GCC 内置的原子操作 __sync_fetch_and_add，保证在多核环境下
@@ -412,6 +412,18 @@ static __always_inline int sigmoid_approx(int x) {
 static __always_inline void update_stat(u32 idx) {
     u64 *val = bpf_map_lookup_elem(&stats_map, &idx);
     if (val) __sync_fetch_and_add(val, 1);
+}
+
+/*
+ * update_stat_n - 原子更新统计计数器（+n）
+ * @idx: 统计项索引（参见 STAT_* 宏定义）
+ * @n:   增加的数量
+ *
+ * 用于需要一次增加多个计数的场景（如累计丢包数）。
+ */
+static __always_inline void update_stat_n(u32 idx, u64 n) {
+    u64 *val = bpf_map_lookup_elem(&stats_map, &idx);
+    if (val) __sync_fetch_and_add(val, n);
 }
 
 /*
@@ -892,12 +904,17 @@ int net_predictor(struct __sk_buff *skb) {
         u64 pacing_rate_bps = (u64)btsk->rate_delivered * btsk->mss_cache;
         raw_pacing = (int)(pacing_rate_bps >> 12);
 
-        /* 检测真实丢包：比较重传计数器 */
+        /* 检测真实丢包：比较重传计数器
+         *
+         * total_retrans 是连接生命周期内的累计重传次数，
+         * 因此需要计算增量（delta）而不是简单地 +1。
+         */
         u32 current_retrans = btsk->total_retrans;
         if (current_retrans > ctx->last_retrans) {
+            u32 delta = current_retrans - ctx->last_retrans;
             ground_truth = 1;  /* 发现真实丢包 */
             ctx->last_retrans = current_retrans;
-            update_stat(STAT_REAL_LOSS);
+            update_stat_n(STAT_REAL_LOSS, delta);  /* 累加实际丢包数 */
         } else {
             ground_truth = 0;  /* 无丢包 */
         }
