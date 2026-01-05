@@ -305,6 +305,19 @@ struct {
     __type(value, u64);
 } clone_budget_percpu SEC(".maps");
 
+/*
+ * Map 9: 动态控制配置表
+ *
+ * 基于混淆矩阵（TP/FP/FN/TN）动态调整的控制参数。
+ * 用户态的 ConfusionMatrixController 负责计算和更新，内核态负责读取和使用。
+ */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, u32);
+    __type(value, struct dynamic_ctrl_config);
+} dynamic_ctrl_map SEC(".maps");
+
 /* --------------------------------------------------------------------------
  * 超慢线 EMA 时间加权衰减表
  * --------------------------------------------------------------------------
@@ -412,6 +425,46 @@ static __always_inline int sigmoid_approx(int x) {
 static __always_inline void update_stat(u32 idx) {
     u64 *val = bpf_map_lookup_elem(&stats_map, &idx);
     if (val) __sync_fetch_and_add(val, 1);
+}
+
+/*
+ * get_dynamic_dead_zone - 获取动态决策阈值
+ *
+ * 从 dynamic_ctrl_map 读取用户态计算的动态阈值。
+ * 如果读取失败，返回默认值 CTRL_DEAD_ZONE。
+ *
+ * 这个阈值由 ConfusionMatrixController 根据混淆矩阵动态调整：
+ *   - FP 多（误报）→ 阈值提高，减少干预
+ *   - FN 多（漏报）→ 阈值降低，增加敏感度
+ */
+static __always_inline int get_dynamic_dead_zone(void) {
+    u32 key = DYNAMIC_CTRL_MAP_KEY;
+    struct dynamic_ctrl_config *cfg = bpf_map_lookup_elem(&dynamic_ctrl_map, &key);
+    if (cfg && cfg->dead_zone >= DYNAMIC_DEAD_ZONE_MIN &&
+               cfg->dead_zone <= DYNAMIC_DEAD_ZONE_MAX) {
+        return cfg->dead_zone;
+    }
+    return CTRL_DEAD_ZONE;  /* 默认值 */
+}
+
+/*
+ * get_dynamic_sample_boost - 获取动态采样增强因子
+ *
+ * 从 dynamic_ctrl_map 读取用户态计算的采样增强百分比。
+ * 返回值范围 [30, 250]，100 表示不变。
+ *
+ * 用于调整正样本（丢包样本）的采样率：
+ *   - 精确率低（误报多）→ boost < 100，减少正样本采样
+ *   - 召回率低（漏报多）→ boost > 100，增加正样本采样
+ */
+static __always_inline int get_dynamic_sample_boost(void) {
+    u32 key = DYNAMIC_CTRL_MAP_KEY;
+    struct dynamic_ctrl_config *cfg = bpf_map_lookup_elem(&dynamic_ctrl_map, &key);
+    if (cfg && cfg->sample_boost_pct >= DYNAMIC_SAMPLE_BOOST_MIN &&
+               cfg->sample_boost_pct <= DYNAMIC_SAMPLE_BOOST_MAX) {
+        return cfg->sample_boost_pct;
+    }
+    return DYNAMIC_SAMPLE_BOOST_DEFAULT;  /* 默认 100% */
 }
 
 /*
@@ -782,6 +835,9 @@ int net_predictor(struct __sk_buff *skb) {
     struct model_weights *w = bpf_map_lookup_elem(&weight_map, &zero);
     if (!p || !w) return TC_ACT_OK;
 
+    /* 获取动态决策阈值（基于混淆矩阵动态调整）*/
+    int dynamic_dead_zone = get_dynamic_dead_zone();
+
     /* 处理默认值 */
     int action_mode = p->action_mode;
     int threshold = p->threshold_high;
@@ -1120,7 +1176,7 @@ int net_predictor(struct __sk_buff *skb) {
             int probe_fresh = (now - pctx->last_update < UDP_PROBE_FRESHNESS_NS);
 
             /* 条件 6：历史风险低（使用 EWMA 平滑后的风险值）*/
-            int low_history_risk = (ctx->smooth_risk < CTRL_DEAD_ZONE);
+            int low_history_risk = (ctx->smooth_risk < dynamic_dead_zone);
 
             /* 六重条件同时满足才走快速路径 */
             if (low_congestion && high_confidence && probe_fresh &&
@@ -1372,14 +1428,14 @@ int net_predictor(struct __sk_buff *skb) {
     ctx->smooth_risk = smooth_risk;
 
     /* 死区滤波：低于阈值时不干预，保护 TCP 自然收敛 */
-    if (smooth_risk < CTRL_DEAD_ZONE) {
+    if (smooth_risk < dynamic_dead_zone) {
         goto data_report;
     }
 
     update_stat(STAT_HIGH_RISK);
 
     /* 连续流形映射：将风险值映射为激活度 */
-    int activation = ((smooth_risk - CTRL_DEAD_ZONE) * 5) >> 2;
+    int activation = ((smooth_risk - dynamic_dead_zone) * 5) >> 2;
     if (activation > 100) activation = 100;
     if (activation < 0) activation = 0;
 
@@ -1501,11 +1557,11 @@ data_report:
      * 调试统计：更新内核态混淆矩阵
      *
      * 只统计有明确真实标签的 TCP 样本（ground_truth != -1）
-     * 预测阈值：与实际动作执行一致，使用 smooth_risk >= CTRL_DEAD_ZONE
+     * 预测阈值：与实际动作执行一致，使用 smooth_risk >= dynamic_dead_zone
      * 无论快速路径还是慢速路径都会执行统计
      */
     if (is_tcp && ground_truth != -1) {
-        int predicted_high = (ctx->smooth_risk >= CTRL_DEAD_ZONE);
+        int predicted_high = (ctx->smooth_risk >= dynamic_dead_zone);
         int actual_loss = (ground_truth == 1);
 
         if (predicted_high && actual_loss) {
@@ -1551,9 +1607,29 @@ data_report:
         u32 threshold = 0;
         int is_high_priority = 0;
 
+        /*
+         * 获取动态采样增强因子（基于混淆矩阵调整）
+         *
+         * sample_boost 范围 [30, 250]，100 = 不变
+         *   - 精确率低 → boost < 100 → 减少正样本采样（避免更多误报）
+         *   - 召回率低 → boost > 100 → 增加正样本采样（学习更多正例）
+         */
+        int sample_boost = get_dynamic_sample_boost();
+
         /* 优先级判断：丢包样本走高优先级通道 */
         if (ground_truth == 1) {
-            threshold = 1000;      /* 100% 采样 */
+            /*
+             * 正样本采样率 = 100% × (sample_boost / 100)
+             *
+             * 设计说明：
+             *   - boost > 100 时：仍限制为 100%（正样本本就稀缺，无需超采）
+             *   - boost < 100 时：降低采样率（因误报过多，减少正样本学习）
+             *   - boost = 100 时：保持默认 100% 全采样
+             *
+             * 这是非对称设计：boost 主要用于"抑制"而非"增强"正样本采样。
+             */
+            threshold = (1000 * sample_boost) / 100;
+            if (threshold > 1000) threshold = 1000;  /* 上限 100%：正样本不超采 */
             is_high_priority = 1;
         }
         /* 以下都走低优先级通道 */
@@ -1563,7 +1639,7 @@ data_report:
             if (rate <= 0) rate = DEFAULT_SAMPLE_RATE;
             threshold = rate * 10;
         }
-        else if (!is_fast_path_flag && ctx->smooth_risk >= CTRL_DEAD_ZONE) {
+        else if (!is_fast_path_flag && ctx->smooth_risk >= dynamic_dead_zone) {
             /* 困难负样本：慢速路径且实际触发了动作但无丢包 */
             threshold = 50;        /* 5% */
         }

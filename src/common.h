@@ -468,6 +468,58 @@ struct train_sample {
     int debug_ema;            /* EMA 值（用于验证）*/
 };
 
+/* --------------------------------------------------------------------------
+ * 第十五部分：混淆矩阵动态控制配置
+ *
+ * 基于混淆矩阵（TP/FP/FN/TN）的实时统计，动态调整控制策略：
+ *   - 决策阈值（dead_zone）：控制触发灵敏度
+ *   - 采样策略：控制训练数据分布
+ *
+ * 调整原理（基于 F1 分解）：
+ *   - 精确率低（FP 多）→ 提高阈值，减少误报
+ *   - 召回率低（FN 多）→ 降低阈值，减少漏报
+ *   - 使用 MCC（Matthews Correlation Coefficient）作为综合指标
+ * -------------------------------------------------------------------------- */
+
+/* 动态阈值边界 */
+#define DYNAMIC_DEAD_ZONE_MIN      15   /* 最低阈值：更敏感 */
+#define DYNAMIC_DEAD_ZONE_MAX      50   /* 最高阈值：更保守 */
+#define DYNAMIC_DEAD_ZONE_DEFAULT  30   /* 默认阈值（与 CTRL_DEAD_ZONE 一致）*/
+
+/* 动态采样边界 */
+#define DYNAMIC_SAMPLE_BOOST_MIN   30   /* 最低 boost（×0.3）*/
+#define DYNAMIC_SAMPLE_BOOST_MAX   250  /* 最高 boost（×2.5）*/
+#define DYNAMIC_SAMPLE_BOOST_DEFAULT 100 /* 默认 boost（×1.0）*/
+
+/* 调整速率限制 */
+#define DYNAMIC_ADJUST_INTERVAL_NS 1000000000ULL  /* 最小调整间隔：1秒 */
+#define DYNAMIC_SMOOTH_ALPHA       25   /* EWMA 平滑因子（α = 25/256 ≈ 0.1）*/
+
+/*
+ * dynamic_ctrl_config - 动态控制参数配置
+ *
+ * 通过 BPF Map 在用户态和内核态之间共享，实现实时参数调整。
+ */
+struct dynamic_ctrl_config {
+    /* 动态决策阈值（替代硬编码的 CTRL_DEAD_ZONE）*/
+    int dead_zone;            /* 当前死区阈值 [15, 50] */
+
+    /* 动态采样参数（影响内核态采样率）*/
+    int sample_boost_pct;     /* 采样增强百分比 [30, 250]，100 = 不变 */
+
+    /* 只读统计（用户态写入，供调试查看）*/
+    int current_precision_pct; /* 当前精确率×100 */
+    int current_recall_pct;    /* 当前召回率×100 */
+    int current_f1_pct;        /* 当前 F1×100 */
+    int current_mcc_pct;       /* 当前 MCC×100（-100~100）*/
+
+    /* 保留字段（内存对齐）*/
+    int reserved[2];
+};
+
+/* dynamic_ctrl_map 索引 */
+#define DYNAMIC_CTRL_MAP_KEY 0
+
 #endif  /* __COMMON_H__ */
 
 /*

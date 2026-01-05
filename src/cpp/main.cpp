@@ -96,6 +96,7 @@
 #include "TinyNN.h"        /* 轻量级神经网络：用户态训练和权重导出 */
 #include "Dashboard.h"     /* 实时监控仪表盘：类似 htop 的终端界面 */
 #include "AdaptiveGating.h" /* 自适应门控控制器：区分系统性盲区与随机噪声 */
+#include "ConfusionMatrixController.h" /* 混淆矩阵动态控制器：基于 TP/FP/FN/TN 调整阈值 */
 
 /* --------------------------------------------------------------------------
  * 全局变量声明
@@ -145,6 +146,7 @@ static int report_map_fd = -1;        /* 上报速率限制 Map（内核 BPF 独
 static int global_map_fd = -1;        /* 废弃，保留用于向后兼容 */
 static int budget_config_map_fd = -1; /* 预算配置 Map（用户态写 → 内核态读）*/
 static int budget_status_map_fd = -1; /* 预算状态 Map（内核态写 → 用户态读）*/
+static int dynamic_ctrl_map_fd = -1;  /* 动态控制 Map（用户态写 → 内核态读）*/
 
 /* 三层防线相关状态 */
 static int clone_budget_percpu_fd = -1;           /* Per-CPU 克隆配额 Map */
@@ -165,6 +167,15 @@ static std::unique_ptr<Dashboard> g_dashboard;
  *   - 三阶段冷启动策略（静默 → 观察 → 自适应）
  */
 static std::unique_ptr<AdaptiveGating::AdaptiveGatingController> g_adaptive_gating;
+
+/*
+ * 混淆矩阵动态控制器
+ *
+ * 利用内核态统计的 TP/FP/FN/TN 四象限数据，综合调整：
+ *   - 决策阈值（dead_zone）：控制内核态触发灵敏度
+ *   - 采样策略（sample_boost）：控制用户态训练数据平衡
+ */
+static std::unique_ptr<ConfusionMatrixController> g_cm_controller;
 
 /* --------------------------------------------------------------------------
  * 探测目标结构
@@ -1439,9 +1450,11 @@ int main(int argc, char *argv[]) {
     struct bpf_map *global_map = bpf_object__find_map_by_name(obj, "global_map");
     struct bpf_map *budget_config_map = bpf_object__find_map_by_name(obj, "budget_config_map");
     struct bpf_map *budget_status_map = bpf_object__find_map_by_name(obj, "budget_status_map");
+    struct bpf_map *dynamic_ctrl_map = bpf_object__find_map_by_name(obj, "dynamic_ctrl_map");
 
     if (!policy_map || !weight_map || !rb_high_map || !rb_low_map || !stats_map ||
-        !clone_budget_map || !probe_map || !report_map || !budget_config_map || !budget_status_map) {
+        !clone_budget_map || !probe_map || !report_map || !budget_config_map || !budget_status_map ||
+        !dynamic_ctrl_map) {
         Dashboard::print_error("Failed to find BPF maps");
         bpf_object__close(obj);
         return 1;
@@ -1457,6 +1470,7 @@ int main(int argc, char *argv[]) {
     global_map_fd = bpf_map__fd(global_map);
     budget_config_map_fd = bpf_map__fd(budget_config_map);
     budget_status_map_fd = bpf_map__fd(budget_status_map);
+    dynamic_ctrl_map_fd = bpf_map__fd(dynamic_ctrl_map);
     int rb_high_fd = bpf_map__fd(rb_high_map);
     int rb_low_fd = bpf_map__fd(rb_low_map);
 
@@ -1600,6 +1614,11 @@ int main(int argc, char *argv[]) {
     g_adaptive_gating->init(init_ns);
     Dashboard::print_init_step("Adaptive gating controller initialized");
 
+    /* 创建混淆矩阵动态控制器 */
+    g_cm_controller = std::make_unique<ConfusionMatrixController>(
+        stats_map_fd, dynamic_ctrl_map_fd);
+    Dashboard::print_init_step("Confusion matrix controller initialized");
+
     /* 创建并启动 Dashboard（在所有初始化消息之后）*/
     g_dashboard = std::make_unique<Dashboard>(ifname, stats_map_fd);
     g_dashboard->warmup_mode = warmup_mode;
@@ -1671,6 +1690,22 @@ int main(int argc, char *argv[]) {
             /* 使用增量计算，只反映最近 1 秒的模型表现 */
             tcp_replay_buffer.update_boost_factor(tp, fp, fn);
             udp_replay_buffer.update_boost_factor(tp, fp, fn);
+
+            /* 混淆矩阵动态控制器：综合 TP/FP/FN/TN 调整决策阈值 */
+            if (g_cm_controller) {
+                g_cm_controller->update(now_ns);
+
+                /* 同步控制器的 boost 因子到 Dashboard 显示 */
+                if (g_dashboard) {
+                    auto diag = g_cm_controller->get_diag_info();
+                    g_dashboard->cm_dead_zone = diag.dead_zone;
+                    g_dashboard->cm_sample_boost = diag.sample_boost;
+                    g_dashboard->cm_precision_pct = static_cast<int>(diag.precision * 100);
+                    g_dashboard->cm_recall_pct = static_cast<int>(diag.recall * 100);
+                    g_dashboard->cm_f1_pct = static_cast<int>(diag.f1 * 100);
+                    g_dashboard->cm_mcc_pct = static_cast<int>(diag.mcc * 100);
+                }
+            }
 
             last_adaptive_update_ns = now_ns;
         }

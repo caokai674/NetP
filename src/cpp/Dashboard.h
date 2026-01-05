@@ -180,6 +180,20 @@ public:
     std::atomic<int> adaptive_target_high_pct{0}; /* 目标误判率区间上限 */
 
     /* ----------------------------------------------------------------------
+     * 混淆矩阵动态控制器状态
+     *
+     * 综合利用 TP/FP/FN/TN 四象限数据动态调整：
+     *   - 决策阈值（dead_zone）：控制内核态触发灵敏度
+     *   - 采样增强（sample_boost）：控制训练数据平衡
+     * ---------------------------------------------------------------------- */
+    std::atomic<int> cm_dead_zone{30};           /* 当前动态死区阈值 */
+    std::atomic<int> cm_sample_boost{100};       /* 当前采样增强百分比 */
+    std::atomic<int> cm_precision_pct{0};        /* 当前精确率×100 */
+    std::atomic<int> cm_recall_pct{0};           /* 当前召回率×100 */
+    std::atomic<int> cm_f1_pct{0};               /* 当前 F1×100 */
+    std::atomic<int> cm_mcc_pct{0};              /* 当前 MCC×100（-100~100）*/
+
+    /* ----------------------------------------------------------------------
      * 调试模式数据（仅 --debug 启用时有效）
      * ---------------------------------------------------------------------- */
     DebugStats* debug_stats{nullptr};             /* 调试统计数据指针 */
@@ -575,6 +589,27 @@ private:
                 << target_low << "% - " << std::setw(4) << target_high << "%]";
             lines.push_back(make_padded_line(oss.str()));
         }
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        /* 混淆矩阵动态控制器状态区域 */
+        int dead_zone = cm_dead_zone.load();
+        int sample_boost = cm_sample_boost.load();
+        int prec = cm_precision_pct.load();
+        int rec = cm_recall_pct.load();
+
+        oss.str(""); oss.clear();
+        oss << " CM Ctrl   DeadZone: " << std::setw(2) << dead_zone
+            << "  Boost: " << std::setw(3) << sample_boost << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        int mcc = cm_mcc_pct.load();
+        oss << "           P:" << std::setw(3) << prec
+            << "% R:" << std::setw(3) << rec
+            << "% F1:" << std::setw(3) << cm_f1_pct.load()
+            << "% MCC:" << std::setw(4) << mcc << "%";
+        lines.push_back(make_padded_line(oss.str()));
 
         /* 调试面板（仅 debug 模式显示）*/
         if (debug_stats) {
