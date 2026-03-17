@@ -115,6 +115,15 @@ public:
         /* 计算 Xavier 缩放因子 */
         float scale1 = std::sqrt(2.0f / INPUT_DIM);   /* 第一层：sqrt(2/7) ≈ 0.535 */
         float scale2 = std::sqrt(2.0f / HIDDEN_DIM);  /* 第二层：sqrt(2/8) ≈ 0.5 */
+        /*  为什么是 sqrt(2/n)？
+         *  数学推导：
+         * - 输入 x 的方差是 Var(x) 
+         * - 输出 y = Σ(w×x)，有 n 个求和项
+         * - 若 w 从 [-a, +a] 均匀分布，则 Var(w) = a²/3  
+         * - 要让 Var(y) = Var(x)（方差不变），需要 n × Var(w) × Var(x) = Var(x)
+         * - 解得 Var(w) = 1/n，即 a = sqrt(3/n)
+         *  加上 ReLU 激活会砍掉一半（负数变 0），所以用 sqrt(2×3/n) ≈ sqrt(2/n)
+         */
 
         /* 使用 Mersenne Twister 随机数生成器
          * 
@@ -278,6 +287,7 @@ public:
         float output_normalized = output / 100.0f;
         float target_normalized = target / 100.0f;
         float output_delta = output_normalized - target_normalized;
+        /* output_delta 是预测值与目标值的差值，范围通常在 [-1, 1] 之间（也可能是NaN，Inf，所以需要裁剪） */
 
         /*
          * 步骤 2.5：梯度裁剪
@@ -299,11 +309,13 @@ public:
         for (int h = 0; h < HIDDEN_DIM; h++) {
             float error = output_delta * w2[h][0];
             hidden_delta[h] = error * relu_derivative(hidden[h]);
+        /* relu_derivative(hidden[h]) 是隐藏层激活值的导数*/
         }
 
         /* 步骤 4：更新第二层权重和偏置 */
         for (int h = 0; h < HIDDEN_DIM; h++) {
             w2[h][0] -= learning_rate * output_delta * hidden[h];
+        /* learning_rate 是学习率*/
         }
         b2[0] -= learning_rate * output_delta;
 
@@ -332,6 +344,7 @@ public:
         for (int i = 0; i < INPUT_DIM; i++) {
             for (int h = 0; h < HIDDEN_DIM; h++) {
                 kernel_weights->w1[i][h] = float_to_short(w1[i][h]);
+                /* float_to_short() 浮点数转定点数*/
             }
         }
 
@@ -446,6 +459,7 @@ public:
         file.write(reinterpret_cast<const char*>(w2), sizeof(w2));
         file.write(reinterpret_cast<const char*>(b2), sizeof(b2));
         file.write(reinterpret_cast<const char*>(&learning_rate), sizeof(learning_rate));
+        /* reinterpret_cast<const char*>() 是类型转换，强制把float32转换为char* */
 
         if (!file.good()) {
             std::cerr << "[TinyNN] Error writing to file: " << path << std::endl;

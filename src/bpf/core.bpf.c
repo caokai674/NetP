@@ -347,9 +347,35 @@ static const __u8 ultra_slow_shift[16] __attribute__((section(".rodata.ema"))) =
 
 /*
  * Sigmoid 查找表（65 个采样点）
- * 使用单独的 section 避免 Clang 14 的 BTF 偏移量 bug
- * 当多个静态数组共存于同一 .rodata section 时，
- * 编译器可能生成错误的 BTF 偏移量信息（都为 0）
+ *
+ * Clang 14 BTF 偏移量 Bug 说明：
+ *   当多个静态 const 数组不指定 section 时，Clang 14 的优化器会按数组大小
+ *   将它们合并到 .rodata.cstXX section（如 .rodata.cst8, .rodata.cst16）。
+ *   但 BTF（BPF Type Format）生成器未同步更新，仍声称变量位于 ".rodata"。
+ *
+ * Bug 表现（实测验证）：
+ *   1. ELF 实际 sections: .rodata.cst8, .rodata.cst16, .rodata.cst32
+ *   2. BTF DATASEC 声称:  ".rodata" (size=0, 不存在于 ELF!)
+ *   3. BTF 中所有变量的 offset 都错误地为 0
+ *
+ * 后果：
+ *   libbpf 加载时按 BTF 查找 ".rodata" section → 找不到 → 加载失败
+ *   错误信息: "sec '.rodata': failed to determine size from ELF: size 0"
+ *
+ * 解决方法：
+ *   使用 __attribute__((section(".rodata.xxx"))) 显式指定 section 名称。
+ *   这样编译器不会进行常量合并优化，BTF 与 ELF section 保持一致。
+ *
+ * 本项目的应用：
+ *   - ultra_slow_shift[16] → .rodata.ema
+ *   - sigmoid_lut[65]      → .rodata.sigmoid
+ *
+ * 验证方法：
+ *   bpftool btf dump file xxx.bpf.o | grep DATASEC  # 检查 section 名
+ *   llvm-readelf -S xxx.bpf.o | grep rodata         # 对比 ELF 实际 section
+ *
+ * 备注：此 bug 在 Clang 15+ 已修复，但为兼容 Clang 14 保留此解决方法。
+ * 同时，我开发本项目的环境是 Debain 12，截止2026年1月，Debain 12的apt仓库中 Clang 14 仍然是最新版本。
  */
 static const __u8 sigmoid_lut[65] __attribute__((section(".rodata.sigmoid"))) = {
       0,   0,   0,   0,   0,   0,   0,   0,

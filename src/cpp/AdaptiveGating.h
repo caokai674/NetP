@@ -554,8 +554,8 @@ private:
         /* 冷却期检查：防止调整过于频繁 */
         if (now_ns - last_adjust_ns_ < MIN_ADJUST_INTERVAL_NS) return;
 
-        double miss_rate = current_miss_rate();
-        int delta = compute_threshold_delta(miss_rate);
+        double miss_rate = current_miss_rate(); /* 当前误判率 */
+        int delta = compute_threshold_delta(miss_rate); /* 计算阈值调整量 */
 
         if (delta == 0) return;
 
@@ -581,12 +581,28 @@ private:
      *
      * 根据当前误判率与目标区间的偏离程度，计算需要调整的步长。
      * 偏离越大，调整步长越大。
+     * 误判率与目标区间的关系：
+     *          太低              目标区间              太高
+     *      ◄────────────┬─────────────────────┬────────────────►
+     *                   │     target_low_     │    target_high_
+     *                   │         ↓           │         ↓
+     *     降低阈值(-1/-2)      保持不变(0)       提高阈值(+1/+2/+3)
+     *         (更敏感)                               (更严格)
+
+     *  | 情况                       | 计算          | delta |
+     *  |----------------------------|---------------|-------|
+     *  | 误判率远超目标 (>2倍range)  | excess > 2.0  | +3    |
+     *  | 误判率超目标 (>1倍range)   | excess > 1.0  | +2    |
+     *  | 误判率略超目标             | excess ≤ 1.0  | +1    |
+     *  | 误判率在目标区间内         | —             | 0     |
+     *  | 误判率略低于目标           | deficit ≤ 2.0 | -1    |
+     *  | 误判率远低于目标           | deficit > 2.0 | -2    |
      */
     int compute_threshold_delta(double miss_rate) const {
-        double range = target_high_ - target_low_;
-        if (range <= 0) return 0;
+        double range = target_high_ - target_low_; /* 目标区间宽度 */
+        if (range <= 0) return 0; /* 目标区间宽度为0，无需调整 */
 
-        if (miss_rate > target_high_) {
+        if (miss_rate > target_high_) { /* 误判率过高 → 提高阈值（更严格）*/
             /* 误判率过高 → 提高阈值（更严格）*/
             double excess = (miss_rate - target_high_) / range;
             if (excess > 2.0) return +3;
@@ -773,27 +789,27 @@ public:
         global_params_.record_miss(now_ns);
 
         /* 获取当前参数 */
-        int threshold = get_current_threshold();
-        int energy_max = threshold * 2;
-        uint64_t decay_interval = get_current_decay_interval();
+        int threshold = get_current_threshold(); /* 当前阈值 */
+        int energy_max = threshold * 2; /* 最大能量值 */
+        uint64_t decay_interval = get_current_decay_interval(); /* 当前衰减间隔 */
 
         /* 步骤 1：时间衰减 */
         if (state.last_decay_ns > 0 && now_ns > state.last_decay_ns) {
-            uint64_t elapsed = now_ns - state.last_decay_ns;
-            int decay_steps = static_cast<int>(elapsed / decay_interval);
+            uint64_t elapsed = now_ns - state.last_decay_ns; /* 时间间隔 */
+            int decay_steps = static_cast<int>(elapsed / decay_interval); /* 衰减步数 */
             if (decay_steps > 0) {
                 state.energy -= decay_steps;
                 if (state.energy < 0) state.energy = 0;
                 state.last_decay_ns = now_ns;
             }
         } else if (state.last_decay_ns == 0) {
-            state.last_decay_ns = now_ns;
+            state.last_decay_ns = now_ns; /* 初始化衰减时间戳 */
         }
 
         /* 步骤 2：累积能量 */
-        state.energy++;
-        state.miss_count++;
-        if (state.energy > energy_max) state.energy = energy_max;
+        state.energy++; /* 增加能量 */
+        state.miss_count++; /* 累计误判次数 */
+        if (state.energy > energy_max) state.energy = energy_max; /* 能量不能超过最大值 */
 
         /* 步骤 3：检查阈值 */
         if (state.energy >= threshold) {
@@ -862,10 +878,10 @@ private:
     int get_current_threshold() const {
         if (manual_mode_) {
             return manual_threshold_;
-        }
+        } /* 手动模式 */
         if (phase_ == StartupPhase::OBSERVE) {
             return OBSERVE_THRESHOLD;
-        }
+        } /* 观察模式 */
         return global_params_.threshold();
     }
 

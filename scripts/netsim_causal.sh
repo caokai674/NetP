@@ -16,7 +16,7 @@
 #     → 延迟和丢包是"自然产生"的
 #
 # 使用方式：
-#   sudo ./scripts/netsim_causal.sh [接口] [场景] [时长] [马尔可夫强度]
+#   sudo ./scripts/netsim_causal.sh [接口] [激烈程度] [时长] [场景]
 #
 # 场景选项：
 #   progressive   - 渐进式拥塞（有明显预警窗口）
