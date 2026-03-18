@@ -25,6 +25,26 @@
 #define __COMMON_H__
 
 /* --------------------------------------------------------------------------
+ * 统计项索引定义
+ *
+ * 用于 stats_map 的键值，内核态和用户态共享
+ * -------------------------------------------------------------------------- */
+#define STAT_PACKETS           0   /* 处理的总包数 */
+#define STAT_TCP_FLOWS         1   /* TCP 流计数 */
+#define STAT_UDP_FLOWS         2   /* UDP 流计数 */
+#define STAT_PREDICTED         3   /* 执行 AI 推理的次数 */
+#define STAT_HIGH_RISK         4   /* 高风险判定次数 */
+#define STAT_QOS_APPLIED       5   /* QoS 提权次数 */
+#define STAT_REAL_LOSS         6   /* 真实丢包检测次数 */
+#define STAT_CLONE_SENT        7   /* 克隆包发送次数 */
+#define STAT_CLONE_BLOCKED     8   /* 三层防线拦截次数 */
+#define STAT_FAST_PATH_SKIP    9   /* 快速路径跳过次数 */
+#define STAT_SMALL_PKT_SKIP    10  /* 小包跳过次数 */
+#define STAT_FULL_PATH_COUNT   11  /* 完整路径处理次数 */
+#define STAT_GATING_FAST_PATH  12  /* 门控快速路径计数 */
+#define STAT_GATING_SLOW_PATH  13  /* 门控慢速路径计数 */
+
+/* --------------------------------------------------------------------------
  * 第一部分：神经网络结构参数
  *
  * 定义了轻量级神经网络的基本结构，采用三层全连接网络（MLP）：
@@ -411,6 +431,12 @@ struct report_ctx {
 #define STAT_DEBUG_FP          27   /* False Positive: 预测高风险但无丢包 */
 #define STAT_DEBUG_TN          28   /* True Negative: 预测低风险且无丢包 */
 #define STAT_DEBUG_FN          29   /* False Negative: 预测低风险但实际丢包 */
+
+/* 实验模式网络性能指标统计索引 */
+#define STAT_RTT_SUM_US        30   /* RTT 累计值（微秒）*/
+#define STAT_RTT_COUNT         31   /* RTT 采样次数 */
+#define STAT_THROUGHPUT_SUM    32   /* 吞吐量累计值（Kbps）*/
+#define STAT_THROUGHPUT_COUNT  33   /* 吞吐量采样次数 */
 
 /* --------------------------------------------------------------------------
  * 第十二部分补充：UDP 机械门控参数

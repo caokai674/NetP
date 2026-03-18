@@ -166,22 +166,6 @@ struct {
     __type(value, u64);
 } stats_map SEC(".maps");
 
-/* 统计项索引定义 */
-#define STAT_PACKETS      0   /* 处理的总包数 */
-#define STAT_TCP_FLOWS    1   /* TCP 流计数 */
-#define STAT_UDP_FLOWS    2   /* UDP 流计数 */
-#define STAT_PREDICTED    3   /* 执行 AI 推理的次数 */
-#define STAT_HIGH_RISK    4   /* 高风险判定次数 */
-#define STAT_QOS_APPLIED  5   /* QoS 提权次数 */
-#define STAT_REAL_LOSS    6   /* 真实丢包检测次数 */
-#define STAT_CLONE_SENT   7   /* 克隆包发送次数 */
-#define STAT_CLONE_BLOCKED 8  /* 三层防线拦截次数 */
-
-/* CPU 开销优化相关统计项 */
-#define STAT_FAST_PATH_SKIP   9   /* 快速路径跳过次数（已标记包）*/
-#define STAT_SMALL_PKT_SKIP   10  /* 小包跳过次数（ACK 等控制包）*/
-#define STAT_FULL_PATH_COUNT  11  /* 完整路径处理次数 */
-
 /*
  * Map 5: 多流状态哈希表
  *
@@ -982,9 +966,24 @@ int net_predictor(struct __sk_buff *skb) {
         /* 提取物理特征 */
         raw_f1 = btsk->srtt_us >> 3;  /* 平滑往返时延（微秒）*/
 
+        /* 统计 RTT 数据用于实验模式（采样：每 10 个包统计一次）*/
+        static u64 sample_counter = 0;
+        if ((++sample_counter & 0x9) == 0) {
+            u32 rtt_us = btsk->srtt_us >> 3;
+            update_stat_n(30, rtt_us);  /* STAT_RTT_SUM_US */
+            update_stat(31);             /* STAT_RTT_COUNT */
+        }
+
         /* 估算 Pacing Rate（物理带宽容量）*/
         u64 pacing_rate_bps = (u64)btsk->rate_delivered * btsk->mss_cache;
         raw_pacing = (int)(pacing_rate_bps >> 12);
+
+        /* 统计吞吐量数据用于实验模式（采样：每 10 个包统计一次）*/
+        if ((sample_counter & 0x9) == 0) {
+            u64 throughput_kbps = pacing_rate_bps >> 10;
+            update_stat_n(32, (u32)throughput_kbps);  /* STAT_THROUGHPUT_SUM */
+            update_stat(33);                           /* STAT_THROUGHPUT_COUNT */
+        }
 
         /* 检测真实丢包：比较重传计数器
          *

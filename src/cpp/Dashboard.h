@@ -63,6 +63,57 @@
 #include "../common.h"
 
 /* --------------------------------------------------------------------------
+ * MetricHistory - 环形缓冲区：存储 30 秒历史数据（1Hz 采样）
+ * -------------------------------------------------------------------------- */
+struct MetricHistory {
+    static constexpr int SIZE = 30;
+    std::array<float, SIZE> values{};
+    int write_pos = 0;
+    float sum = 0;
+    float peak = 0;
+    int count = 0;
+
+    void push(float val) {
+        sum -= values[write_pos];
+        values[write_pos] = val;
+        sum += val;
+        write_pos = (write_pos + 1) % SIZE;
+        if (count < SIZE) count++;
+        peak = std::max(peak, val);
+    }
+
+    float avg() const { return count > 0 ? sum / count : 0; }
+    float current() const {
+        int pos = (write_pos - 1 + SIZE) % SIZE;
+        return values[pos];
+    }
+};
+
+/* --------------------------------------------------------------------------
+ * ExperimentData - 实验模式数据
+ * -------------------------------------------------------------------------- */
+struct ExperimentData {
+    MetricHistory rtt_ms;
+    MetricHistory throughput_mbps;
+    MetricHistory loss_rate_pct;
+
+    enum Phase { BASELINE, TREATMENT, RECOVERY };
+    Phase phase = BASELINE;
+
+    struct Snapshot {
+        float rtt_avg = 0;
+        float throughput_avg = 0;
+        float loss_rate_avg = 0;
+    } baseline;
+
+    void save_baseline() {
+        baseline.rtt_avg = rtt_ms.avg();
+        baseline.throughput_avg = throughput_mbps.avg();
+        baseline.loss_rate_avg = loss_rate_pct.avg();
+    }
+};
+
+/* --------------------------------------------------------------------------
  * DebugStats - 调试模式统计数据
  * --------------------------------------------------------------------------
  *
@@ -114,11 +165,12 @@ class Dashboard {
 public:
     /* 输出模式枚举 */
     enum class OutputMode {
-        SILENT,   /* 静默模式：仅启动/关闭消息 */
-        MINIMAL,  /* 最小模式：单行状态 */
-        STANDARD, /* 标准模式：优化后的仪表盘 */
-        DETAILED, /* 详细模式：标准 + 性能指标 */
-        DEBUG     /* 调试模式：详细 + 混淆矩阵 */
+        SILENT,     /* 静默模式：仅启动/关闭消息 */
+        MINIMAL,    /* 最小模式：单行状态 */
+        STANDARD,   /* 标准模式：优化后的仪表盘 */
+        DETAILED,   /* 详细模式：标准 + 性能指标 */
+        DEBUG,      /* 调试模式：详细 + 混淆矩阵 */
+        EXPERIMENT  /* 实验模式：聚焦核心指标 + 趋势图 */
     };
 
     /*
@@ -219,6 +271,7 @@ private:
     bool first_render_ = true;                            /* 是否首次渲染 */
     OutputMode output_mode_ = OutputMode::STANDARD;       /* 当前输出模式 */
     int refresh_interval_ms_ = REFRESH_INTERVAL_MS;       /* 刷新间隔（毫秒）*/
+    ExperimentData* experiment_data_{nullptr};            /* 实验模式数据 */
 
     /*
      * 速率计算所需的历史数据
@@ -260,6 +313,10 @@ public:
         if (debug_stats) {
             delete debug_stats;
             debug_stats = nullptr;
+        }
+        if (experiment_data_) {
+            delete experiment_data_;
+            experiment_data_ = nullptr;
         }
     }
 
@@ -327,6 +384,49 @@ public:
      */
     DebugStats* get_debug_stats() const {
         return debug_stats;
+    }
+
+    /*
+     * enable_experiment_mode - 启用实验模式
+     *
+     * 分配实验数据结构并切换到 EXPERIMENT 输出模式
+     */
+    void enable_experiment_mode() {
+        if (!experiment_data_) {
+            experiment_data_ = new ExperimentData();
+        }
+        output_mode_ = OutputMode::EXPERIMENT;
+    }
+
+    /*
+     * set_experiment_phase - 设置实验阶段
+     *
+     * 切换实验阶段，从 BASELINE 切换到 TREATMENT 时自动保存基线数据
+     */
+    void set_experiment_phase(ExperimentData::Phase phase) {
+        if (!experiment_data_) return;
+
+        if (phase == ExperimentData::TREATMENT &&
+            experiment_data_->phase == ExperimentData::BASELINE) {
+            experiment_data_->save_baseline();
+        }
+
+        experiment_data_->phase = phase;
+    }
+
+    /*
+     * get_phase_name - 获取当前阶段名称
+     *
+     * 返回当前实验阶段的字符串表示
+     */
+    const char* get_phase_name() const {
+        if (!experiment_data_) return "N/A";
+        switch (experiment_data_->phase) {
+            case ExperimentData::BASELINE: return "BASELINE";
+            case ExperimentData::TREATMENT: return "TREATMENT";
+            case ExperimentData::RECOVERY: return "RECOVERY";
+            default: return "UNKNOWN";
+        }
     }
 
     /*
@@ -428,6 +528,9 @@ private:
                 return;
             case OutputMode::DEBUG:
                 render_debug();
+                return;
+            case OutputMode::EXPERIMENT:
+                render_experiment();
                 return;
         }
     }
@@ -1278,6 +1381,184 @@ private:
     }
 
     /*
+     * render_experiment - 实验模式渲染
+     *
+     * 聚焦核心网络性能指标，提供趋势可视化和基线对比
+     */
+    void render_experiment() {
+        if (!experiment_data_) return;
+
+        auto now = std::chrono::steady_clock::now();
+        auto uptime = std::chrono::duration_cast<std::chrono::seconds>(now - start_time_).count();
+
+        /* 从内核读取原始数据 */
+        uint64_t rtt_sum = 0, rtt_count = 0;
+        uint64_t tp_sum = 0, tp_count = 0;
+        uint64_t packets = 0, loss = 0;
+
+        if (stats_map_fd_ >= 0) {
+            read_stat(30, rtt_sum);
+            read_stat(31, rtt_count);
+            read_stat(32, tp_sum);
+            read_stat(33, tp_count);
+            read_stat(STAT_PACKETS, packets);
+            read_stat(STAT_REAL_LOSS, loss);
+        }
+
+        /* 计算当前指标 */
+        float rtt_ms = rtt_count > 0 ? (rtt_sum / (float)rtt_count) / 1000.0f : 0;
+        float tp_mbps = tp_count > 0 ? (tp_sum / (float)tp_count) / 1000.0f : 0;
+        float loss_pct = packets > 0 ? (loss * 100.0f) / packets : 0;
+
+        /* 更新历史数据 */
+        experiment_data_->rtt_ms.push(rtt_ms);
+        experiment_data_->throughput_mbps.push(tp_mbps);
+        experiment_data_->loss_rate_pct.push(loss_pct);
+
+        /* 格式化运行时间 */
+        int hours = uptime / 3600;
+        int mins = (uptime % 3600) / 60;
+        int secs = uptime % 60;
+
+        /* 阶段名称 */
+        const char* phase_name = "UNKNOWN";
+        switch (experiment_data_->phase) {
+            case ExperimentData::BASELINE: phase_name = "BASELINE"; break;
+            case ExperimentData::TREATMENT: phase_name = "TREATMENT"; break;
+            case ExperimentData::RECOVERY: phase_name = "RECOVERY"; break;
+        }
+
+        std::vector<std::string> lines;
+        std::ostringstream oss;
+
+        /* 标题栏 */
+        lines.push_back("┌─────────────────────────────────────────────────────┐");
+        oss << "│ [EXPERIMENT] Phase: " << std::setw(10) << std::left << phase_name
+            << " Uptime: " << std::setfill('0') << std::setw(2) << hours << ":"
+            << std::setw(2) << mins << ":" << std::setw(2) << secs << std::setfill(' ') << " │";
+        lines.push_back(oss.str());
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+        lines.push_back("│ Network Metrics (Current / Avg / Peak)              │");
+
+        /* RTT 行 */
+        oss.str(""); oss.clear();
+        oss << "│  RTT:       " << std::setw(5) << std::fixed << std::setprecision(1) << rtt_ms << "ms /"
+            << std::setw(5) << experiment_data_->rtt_ms.avg() << "ms /"
+            << std::setw(5) << experiment_data_->rtt_ms.peak << "ms  "
+            << render_sparkline(experiment_data_->rtt_ms) << " │";
+        lines.push_back(oss.str());
+
+        /* 吞吐量行 */
+        oss.str(""); oss.clear();
+        oss << "│  Throughput:" << std::setw(4) << std::fixed << std::setprecision(0) << tp_mbps << "Mbps/"
+            << std::setw(4) << experiment_data_->throughput_mbps.avg() << "Mbps/"
+            << std::setw(4) << experiment_data_->throughput_mbps.peak << "Mbps "
+            << render_sparkline(experiment_data_->throughput_mbps) << " │";
+        lines.push_back(oss.str());
+
+        /* 丢包率行 */
+        oss.str(""); oss.clear();
+        oss << "│  Loss Rate: " << std::setw(4) << std::fixed << std::setprecision(1) << loss_pct << "% /"
+            << std::setw(4) << experiment_data_->loss_rate_pct.avg() << "% /"
+            << std::setw(4) << experiment_data_->loss_rate_pct.peak << "%  "
+            << render_sparkline(experiment_data_->loss_rate_pct) << " │";
+        lines.push_back(oss.str());
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        /* AI 性能区域 */
+        uint64_t predicted = 0, high_risk = 0;
+        uint64_t qos = 0, clone = 0, block = 0;
+        uint64_t gating_fast = 0, gating_slow = 0;
+
+        if (stats_map_fd_ >= 0) {
+            read_stat(STAT_PREDICTED, predicted);
+            read_stat(STAT_HIGH_RISK, high_risk);
+            read_stat(STAT_QOS_APPLIED, qos);
+            read_stat(STAT_CLONE_SENT, clone);
+            read_stat(STAT_CLONE_BLOCKED, block);
+            read_stat(12, gating_fast);
+            read_stat(13, gating_slow);
+        }
+
+        float high_risk_pct = predicted > 0 ? (high_risk * 100.0f) / predicted : 0;
+        float gating_pct = (gating_fast + gating_slow) > 0 ?
+            (gating_fast * 100.0f) / (gating_fast + gating_slow) : 0;
+
+        lines.push_back("│ AI Performance                                      │");
+        oss.str(""); oss.clear();
+        oss << "│  Predictions: " << std::setw(6) << format_number(predicted)
+            << "  High-Risk: " << std::setw(5) << high_risk << " ("
+            << std::setw(4) << std::fixed << std::setprecision(1) << high_risk_pct << "%)     │";
+        lines.push_back(oss.str());
+
+        oss.str(""); oss.clear();
+        oss << "│  Actions:     QoS: " << std::setw(5) << qos
+            << "  Clone: " << std::setw(4) << clone
+            << "  Block: " << std::setw(3) << block << "       │";
+        lines.push_back(oss.str());
+
+        oss.str(""); oss.clear();
+        oss << "│  Gating:      Fast: " << std::setw(5) << std::fixed << std::setprecision(1)
+            << gating_pct << "%  Slow: " << std::setw(5) << (100 - gating_pct) << "%            │";
+        lines.push_back(oss.str());
+
+        /* 基线对比区域 */
+        if (experiment_data_->phase != ExperimentData::BASELINE) {
+            lines.push_back("├─────────────────────────────────────────────────────┤");
+            lines.push_back("│ Experiment Stats (vs Baseline)                      │");
+
+            float loss_change = experiment_data_->baseline.loss_rate_avg > 0 ?
+                ((experiment_data_->baseline.loss_rate_avg - experiment_data_->loss_rate_pct.avg()) /
+                 experiment_data_->baseline.loss_rate_avg) * 100.0f : 0;
+
+            float rtt_change = experiment_data_->baseline.rtt_avg > 0 ?
+                ((experiment_data_->baseline.rtt_avg - experiment_data_->rtt_ms.avg()) /
+                 experiment_data_->baseline.rtt_avg) * 100.0f : 0;
+
+            float tp_change = experiment_data_->baseline.throughput_avg > 0 ?
+                ((experiment_data_->throughput_mbps.avg() - experiment_data_->baseline.throughput_avg) /
+                 experiment_data_->baseline.throughput_avg) * 100.0f : 0;
+
+            oss.str(""); oss.clear();
+            oss << "│  Loss Reduction:  " << std::setw(6) << std::showpos << std::fixed << std::setprecision(1)
+                << loss_change << "% " << (loss_change > 0 ? "↓" : "↑") << std::noshowpos << "                          │";
+            lines.push_back(oss.str());
+
+            oss.str(""); oss.clear();
+            oss << "│  RTT Improvement: " << std::setw(6) << std::showpos << std::fixed << std::setprecision(1)
+                << rtt_change << "% " << (rtt_change > 0 ? "↓" : "↑") << std::noshowpos << "                          │";
+            lines.push_back(oss.str());
+
+            oss.str(""); oss.clear();
+            oss << "│  Throughput Gain: " << std::setw(6) << std::showpos << std::fixed << std::setprecision(1)
+                << tp_change << "% " << (tp_change > 0 ? "↑" : "↓") << std::noshowpos << "                          │";
+            lines.push_back(oss.str());
+        }
+
+        lines.push_back("└─────────────────────────────────────────────────────┘");
+        lines.push_back("  [B]aseline [T]reatment [R]ecovery  Ctrl+C to stop");
+
+        /* 渲染输出 */
+        int current_lines = lines.size();
+
+        if (first_render_) {
+            std::cout << "\n\033[J";
+        } else if (last_panel_lines_ > 0) {
+            std::cout << "\033[" << last_panel_lines_ << "A\r\033[J";
+        }
+
+        for (const auto& line : lines) {
+            std::cout << line << "\033[K\n";
+        }
+        std::cout << std::flush;
+
+        first_render_ = false;
+        last_panel_lines_ = current_lines;
+    }
+
+    /*
      * make_padded_line - 生成填充到固定宽度的行
      *
      * 自动计算需要填充的空格数，确保每行右边框对齐
@@ -1287,6 +1568,41 @@ private:
         int padding = PANEL_INNER_WIDTH - content_len;
         if (padding < 0) padding = 0;
         return "│" + content + std::string(padding, ' ') + "│";
+    }
+
+    /*
+     * render_sparkline - 渲染 ASCII 趋势图
+     *
+     * 使用 Unicode 块字符绘制迷你趋势图
+     */
+    std::string render_sparkline(const MetricHistory& hist, int width = 12) {
+        if (hist.count == 0) return std::string(width, ' ');
+
+        float min_val = hist.values[0], max_val = hist.values[0];
+        for (int i = 0; i < hist.count; i++) {
+            min_val = std::min(min_val, hist.values[i]);
+            max_val = std::max(max_val, hist.values[i]);
+        }
+
+        float range = max_val - min_val;
+        if (range < 0.001f) {
+            std::string result;
+            for (int i = 0; i < width; i++) result += "▄";
+            return result;
+        }
+
+        const char* blocks[] = {"▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
+        std::string result;
+        int step = std::max(1, hist.count / width);
+
+        for (int i = 0; i < width && i * step < hist.count; i++) {
+            float val = hist.values[i * step];
+            int level = (int)((val - min_val) / range * 7);
+            level = std::max(0, std::min(level, 7));
+            result += blocks[level];
+        }
+
+        return result;
     }
 
     /*

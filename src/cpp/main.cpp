@@ -75,6 +75,7 @@
 #include <list>            /* 双向链表容器，迭代器在插入时保持稳定 */
 #include <string>          /* 字符串类 */
 #include <iomanip>         /* 格式化输出，提供 setw, setprecision 等 */
+#include <fstream>         /* 文件流，提供 ofstream 用于 CSV 输出 */
 #include <cmath>           /* 数学函数，提供 abs, min, max 等 */
 #include <net/if.h>        /* 网卡接口，提供 if_nametoindex() */
 
@@ -156,6 +157,12 @@ static std::atomic<uint64_t> gating_miss_count{0};     /* 门控误判计数 */
 
 /* Dashboard 仪表盘实例 */
 static std::unique_ptr<Dashboard> g_dashboard;
+
+/* CSV 日志文件流 */
+static std::ofstream g_csv_file;
+
+/* 实验阶段切换请求标志（信号安全）*/
+static std::atomic<int> phase_change_request{0};
 
 /*
  * 自适应门控控制器
@@ -846,6 +853,18 @@ static void atexit_handler() {
  * -------------------------------------------------------------------------- */
 void sig_handler(int sig) {
     running.store(false, std::memory_order_relaxed);
+    if (g_csv_file.is_open()) {
+        g_csv_file.close();
+    }
+}
+
+/*
+ * handle_phase_signal - 实验阶段切换信号处理函数
+ *
+ * 响应 SIGUSR1 信号，切换实验阶段（BASELINE -> TREATMENT -> RECOVERY）
+ */
+void handle_phase_signal(int sig) {
+    phase_change_request.fetch_add(1, std::memory_order_relaxed);
 }
 
 /*
@@ -1204,19 +1223,20 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
 }
 
 /* print_stats - 打印统计信息 */
+/* print_stats - 打印统计信息（已禁用，改用 CSV 输出）
 void print_stats() {
     if (stats_map_fd < 0) return;
 
     const char *stat_names[] = {
-        "Packets",       /* 处理的总包数 */
-        "TCP Flows",     /* TCP 流计数 */
-        "UDP Flows",     /* UDP 流计数 */
-        "Predicted",     /* 预测的包数 */
-        "High Risk",     /* 高风险包数 */
-        "QoS Applied",   /* 应用 QoS 的包数 */
-        "Real Loss",     /* 真实丢包计数 */
-        "Clones Sent",   /* 克隆包发送计数 */
-        "Clones Blocked" /* 三层防线拦截计数 */
+        "Packets",       
+        "TCP Flows",     
+        "UDP Flows",     
+        "Predicted",     
+        "High Risk",     
+        "QoS Applied",   
+        "Real Loss",     
+        "Clones Sent",   
+        "Clones Blocked" 
     };
 
     std::cout << "\n===   NetPredictor    Statistics   ===" << std::endl;
@@ -1229,7 +1249,6 @@ void print_stats() {
         }
     }
 
-    /* 快速路径统计（CPU 开销优化效果）*/
     __u64 fast_skip = 0, small_skip = 0, full_path = 0;
     __u32 key;
 
@@ -1251,7 +1270,6 @@ void print_stats() {
                   << "Full Path: " << full_path << ")" << std::endl;
     }
 
-    /* 门控统计（机械门控效率）*/
     __u64 gating_fast = 0, gating_slow = 0;
     __u32 key_gating_fast = 20;
     __u32 key_gating_slow = 21;
@@ -1275,6 +1293,7 @@ void print_stats() {
         }
     }
 }
+*/
 
 /*
  * budget_manager_loop - 配额管理线程
@@ -1408,6 +1427,8 @@ int main(int argc, char *argv[]) {
         if (strcmp(argv[i], "--debug") == 0) {
             g_debug_mode = true;
             output_mode = Dashboard::OutputMode::DEBUG;
+        } else if (strcmp(argv[i], "--experiment") == 0) {
+            output_mode = Dashboard::OutputMode::EXPERIMENT;
         } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--silent") == 0) {
             output_mode = Dashboard::OutputMode::SILENT;
         } else if (strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--minimal") == 0) {
@@ -1422,7 +1443,8 @@ int main(int argc, char *argv[]) {
                       << "  -m, --minimal   Minimal mode (single line status)\n"
                       << "  (default)       Standard mode (optimized dashboard)\n"
                       << "  -d, --detailed  Detailed mode (standard + performance)\n"
-                      << "  --debug         Debug mode (detailed + confusion matrix)\n";
+                      << "  --debug         Debug mode (detailed + confusion matrix)\n"
+                      << "  --experiment    Experiment mode (core metrics + trends)\n";
             return 0;
         } else {
             ifname = argv[i];
@@ -1508,6 +1530,7 @@ int main(int argc, char *argv[]) {
             stats_level = STATS_LEVEL_STANDARD;
             break;
         case Dashboard::OutputMode::DETAILED:
+        case Dashboard::OutputMode::EXPERIMENT:
             stats_level = STATS_LEVEL_DETAILED;
             break;
         case Dashboard::OutputMode::DEBUG:
@@ -1636,6 +1659,7 @@ int main(int argc, char *argv[]) {
     signal(SIGABRT, fatal_sig_handler);
     signal(SIGBUS, fatal_sig_handler);
     signal(SIGFPE, fatal_sig_handler);
+    signal(SIGUSR1, handle_phase_signal);  /* 实验阶段切换 */
 
     /* 启动侧信道探测线程 */
     g_probe = std::make_unique<ProbeManager>();
@@ -1666,7 +1690,35 @@ int main(int argc, char *argv[]) {
     if (g_debug_mode) {
         g_dashboard->enable_debug();
     }
+    if (output_mode == Dashboard::OutputMode::EXPERIMENT) {
+        g_dashboard->enable_experiment_mode();
+    }
     g_dashboard->start();
+
+    /* 创建 CSV 日志文件 */
+    {
+        system("mkdir -p ./logs");
+        time_t now = time(nullptr);
+        struct tm* t = localtime(&now);
+        char filename[256];
+        snprintf(filename, sizeof(filename),
+                 "./logs/netpredictor_%04d%02d%02d_%02d%02d%02d.csv",
+                 t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
+                 t->tm_hour, t->tm_min, t->tm_sec);
+
+        g_csv_file.open(filename, std::ios::out);
+        if (g_csv_file.is_open()) {
+            g_csv_file << "timestamp,total_packets,tcp_flows,udp_flows,"
+                       << "predicted,high_risk,qos_applied,real_loss,clones_sent,clones_blocked,"
+                       << "rtt_avg_ms,throughput_avg_mbps,"
+                       << "train_count,train_rate_tps,"
+                       << "fast_path_pct,gating_fast,gating_slow,"
+                       << "tp,fp,tn,fn,precision_pct,recall_pct,f1_pct\n";
+            std::cout << "[CSV] Logging to " << filename << std::endl;
+        } else {
+            std::cerr << "[CSV] Failed to open " << filename << std::endl;
+        }
+    }
 
     /* 阶段8: 主事件循环 */
     uint64_t last_adaptive_update_ns = 0;
@@ -1748,6 +1800,86 @@ int main(int argc, char *argv[]) {
             }
 
             last_adaptive_update_ns = now_ns;
+
+            /* 写入 CSV 数据（每秒一次）*/
+            if (g_csv_file.is_open()) {
+                __u32 key;
+                __u64 packets=0, tcp_flows=0, udp_flows=0, predicted=0, high_risk=0;
+                __u64 qos=0, loss=0, clones=0, blocked=0;
+                __u64 gating_f=0, gating_s=0;
+                __u64 tp_val=0, fp_val=0, tn_val=0, fn_val=0;
+                __u64 rtt_sum=0, rtt_cnt=0, tp_sum=0, tp_cnt=0;
+
+                /* 读取核心统计 */
+                key = STAT_PACKETS; bpf_map_lookup_elem(stats_map_fd, &key, &packets);
+                key = STAT_TCP_FLOWS; bpf_map_lookup_elem(stats_map_fd, &key, &tcp_flows);
+                key = STAT_UDP_FLOWS; bpf_map_lookup_elem(stats_map_fd, &key, &udp_flows);
+                key = STAT_PREDICTED; bpf_map_lookup_elem(stats_map_fd, &key, &predicted);
+                key = STAT_HIGH_RISK; bpf_map_lookup_elem(stats_map_fd, &key, &high_risk);
+                key = STAT_QOS_APPLIED; bpf_map_lookup_elem(stats_map_fd, &key, &qos);
+                key = STAT_REAL_LOSS; bpf_map_lookup_elem(stats_map_fd, &key, &loss);
+                key = STAT_CLONE_SENT; bpf_map_lookup_elem(stats_map_fd, &key, &clones);
+                key = STAT_CLONE_BLOCKED; bpf_map_lookup_elem(stats_map_fd, &key, &blocked);
+
+                /* 读取门控统计 */
+                key = STAT_GATING_FAST_PATH; bpf_map_lookup_elem(stats_map_fd, &key, &gating_f);
+                key = STAT_GATING_SLOW_PATH; bpf_map_lookup_elem(stats_map_fd, &key, &gating_s);
+
+                /* 读取混淆矩阵 */
+                key = STAT_DEBUG_TP; bpf_map_lookup_elem(stats_map_fd, &key, &tp_val);
+                key = STAT_DEBUG_FP; bpf_map_lookup_elem(stats_map_fd, &key, &fp_val);
+                key = STAT_DEBUG_TN; bpf_map_lookup_elem(stats_map_fd, &key, &tn_val);
+                key = STAT_DEBUG_FN; bpf_map_lookup_elem(stats_map_fd, &key, &fn_val);
+
+                /* 读取 RTT 和吞吐量 */
+                key = STAT_RTT_SUM_US; bpf_map_lookup_elem(stats_map_fd, &key, &rtt_sum);
+                key = STAT_RTT_COUNT; bpf_map_lookup_elem(stats_map_fd, &key, &rtt_cnt);
+                key = STAT_THROUGHPUT_SUM; bpf_map_lookup_elem(stats_map_fd, &key, &tp_sum);
+                key = STAT_THROUGHPUT_COUNT; bpf_map_lookup_elem(stats_map_fd, &key, &tp_cnt);
+
+                /* 计算派生指标 */
+                float fast_pct = (gating_f + gating_s > 0) ? gating_f * 100.0f / (gating_f + gating_s) : 0;
+                float prec = (tp_val + fp_val > 0) ? tp_val * 100.0f / (tp_val + fp_val) : 0;
+                float recall = (tp_val + fn_val > 0) ? tp_val * 100.0f / (tp_val + fn_val) : 0;
+                float f1 = (prec + recall > 0) ? 2 * prec * recall / (prec + recall) : 0;
+                float rtt_ms = (rtt_cnt > 0) ? rtt_sum / 1000.0f / rtt_cnt : 0;
+                float tp_mbps = (tp_cnt > 0) ? tp_sum / 1000.0f / tp_cnt : 0;
+
+                /* 计算训练速率 */
+                static int last_train = 0;
+                int train_rate = train_count - last_train;
+                last_train = train_count;
+
+                /* 写入 CSV 行 */
+                g_csv_file << now_ns / 1000000000 << ","
+                           << packets << "," << tcp_flows << "," << udp_flows << ","
+                           << predicted << "," << high_risk << "," << qos << "," << loss << "," << clones << "," << blocked << ","
+                           << rtt_ms << "," << tp_mbps << ","
+                           << train_count << "," << train_rate << ","
+                           << fast_pct << "," << gating_f << "," << gating_s << ","
+                           << tp_val << "," << fp_val << "," << tn_val << "," << fn_val << ","
+                           << prec << "," << recall << "," << f1 << "\n";
+
+                /* 每 10 秒 flush 一次，减少 I/O 阻塞 */
+                static int csv_counter = 0;
+                if (++csv_counter >= 10) {
+                    g_csv_file.flush();
+                    csv_counter = 0;
+                }
+            }
+
+            /* 处理实验阶段切换请求（来自 SIGUSR1 信号）*/
+            if (phase_change_request.load(std::memory_order_relaxed) > 0) {
+                phase_change_request.store(0, std::memory_order_relaxed);
+                if (g_dashboard) {
+                    const char* current = g_dashboard->get_phase_name();
+                    if (strcmp(current, "BASELINE") == 0) {
+                        g_dashboard->set_experiment_phase(ExperimentData::TREATMENT);
+                    } else if (strcmp(current, "TREATMENT") == 0) {
+                        g_dashboard->set_experiment_phase(ExperimentData::RECOVERY);
+                    }
+                }
+            }
         }
     }
 
@@ -1775,7 +1907,14 @@ int main(int argc, char *argv[]) {
     }
 
     budget_thread.join();
-    print_stats();
+
+    // print_stats();  /* 已禁用，改用 CSV 输出 */
+
+    if (g_csv_file.is_open()) {
+        g_csv_file.close();
+        std::cout << "[CSV] Log file closed" << std::endl;
+    }
+
     cleanup_tc();
     ring_buffer__free(rb);
     bpf_object__close(obj);
