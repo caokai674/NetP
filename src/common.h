@@ -223,6 +223,7 @@ struct control_policy {
     int threshold_high;   /* 风险阈值（超过此值触发干预）*/
     int enable_ai;        /* AI 开关（1=启用，0=禁用）*/
     int sample_rate;      /* 采样率（百分比）*/
+    int stats_level;      /* 统计收集级别（0=最小，1=标准，2=详细，3=调试）*/
 };
 
 /* 默认配置值 */
@@ -230,6 +231,13 @@ struct control_policy {
 #define DEFAULT_THRESHOLD_HIGH 60
 #define DEFAULT_ENABLE_AI      1
 #define DEFAULT_SAMPLE_RATE    5
+#define DEFAULT_STATS_LEVEL    1
+
+/* 统计收集级别定义 */
+#define STATS_LEVEL_MINIMAL    0  /* 最小：仅核心计数器 */
+#define STATS_LEVEL_STANDARD   1  /* 标准：核心 + 基础性能统计 */
+#define STATS_LEVEL_DETAILED   2  /* 详细：标准 + 门控统计 */
+#define STATS_LEVEL_DEBUG      3  /* 调试：全部统计 + 混淆矩阵 */
 
 /* 热身期配置（收集初始训练样本）*/
 #define WARMUP_SAMPLE_RATE     25   /* 热身期采样率（更高以加速收集）*/

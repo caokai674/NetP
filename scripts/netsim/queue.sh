@@ -102,42 +102,30 @@ setup_queue_htb() {
         #   需要在不破坏 BPF 监控的前提下实现 egress 限速。
         #
         # 解决方案：
-        #   使用 police action 进行限速，关键配置：
-        #     1. prio 65535（最低优先级）：确保 BPF 程序先处理数据包
-        #     2. conform-exceed pass/drop：符合速率的包通过，超出的包丢弃
-        #     3. action continue：让数据包继续经过后续处理
+        #   使用 IFB 虚拟设备实现真正的 DSCP 优先级队列
+        #   - 物理接口保留 clsact（BPF 程序）
+        #   - IFB 设备运行 HTB + fq_codel（真实排队延迟）
         #
         # =========================================================================
-        
+
         echo "  [clsact 兼容模式] 检测到 NetPredictor BPF 程序"
-        echo "  使用 police action 进行 egress 限速（prio 65535，BPF 优先）"
-        
+        echo "  使用 IFB 方案实现 DSCP 优先级队列"
+
         # 保存配置信息供后续使用
         CLSACT_COMPAT_MODE=true
         export CLSACT_COMPAT_MODE
-        
-        # 清理旧的 police filter
-        tc filter del dev "$iface" egress prio 65535 2>/dev/null || true
-        
-        # 计算 burst 大小（至少要能容纳一个 MTU）
-        local burst_bytes=$((Q_BURST * 1024))
-        [ "$burst_bytes" -lt 1600 ] && burst_bytes=1600
-        
-        # 添加 police filter 进行限速
-        # - prio 65535：最低优先级，确保 BPF 程序（通常 prio 1）先处理
-        # - conform-exceed pass/drop：符合速率通过，超出丢弃
-        tc filter add dev "$iface" egress prio 65535 protocol all matchall \
-            action police rate "${effective_rate}kbit" burst "${burst_bytes}" \
-            conform-exceed pass/drop 2>/dev/null || {
-            echo "  警告: 无法添加 police filter，egress 将不受限速"
-        }
-        
-        echo "  上行限速: ${effective_rate} kbit/s (police)"
-        echo "$Q_NAME:$effective_rate:$Q_BURST:$Q_LIMIT:$Q_TARGET:clsact" > "$CURRENT_CONFIG"
-        
-        # 可选：添加传播延迟
+
+        # 调用 IFB 方案（替代 setup_queue_dscp_aware）
+        setup_queue_ifb "$iface" "$effective_rate" "$Q_BURST" "$Q_LIMIT" "$Q_TARGET"
+
+        echo "  上行限速: ${effective_rate} kbit/s (IFB + HTB)"
+        echo "$Q_NAME:$effective_rate:$Q_BURST:$Q_LIMIT:$Q_TARGET:ifb" > "$CURRENT_CONFIG"
+
+        # 传播延迟现在可以支持了
         if [ "$prop_delay" -gt 0 ]; then
-            echo "提示: 传播延迟 ${prop_delay}ms 需要 IFB 支持，暂未启用" >&2
+            tc qdisc add dev ifb0 parent 10: handle 100: netem delay "${prop_delay}ms" 2>/dev/null || true
+            tc qdisc add dev ifb0 parent 20: handle 200: netem delay "${prop_delay}ms" 2>/dev/null || true
+            echo "  [IFB 模式] 已添加传播延迟: ${prop_delay}ms"
         fi
     else
         # 标准模式：使用 HTB（无 clsact 冲突）
@@ -167,6 +155,156 @@ setup_queue_htb() {
         
         echo "$Q_NAME:$effective_rate:$Q_BURST:$Q_LIMIT:$Q_TARGET" > "$CURRENT_CONFIG"
     fi
+}
+
+# =============================================================================
+# 设置 DSCP 感知的优先级队列（clsact 兼容模式专用）
+#
+# 核心创新：多层 Police Filter 实现优先级队列
+#   - 高优先级通道（DSCP EF/CS7）：80% 带宽配额，2x burst
+#   - 低优先级通道（其他流量）：20% 带宽配额，1x burst
+#
+# 工作原理：
+#   1. prio 100 filter 匹配 DSCP EF (0xB8) 和 CS7 (0xE0)
+#   2. 高优先级包通过 police 限速后 pass/pipe（继续到下一层）
+#   3. prio 200 filter 匹配所有剩余流量（低优先级）
+#   4. 低优先级包通过更严格的 police 限速，超限 drop
+#
+# 参数：
+#   $1 - 网络接口
+#   $2 - 总带宽 (kbit/s)
+#   $3 - 总 burst (KB)
+# =============================================================================
+setup_queue_dscp_aware() {
+    local iface="$1"
+    local total_rate="$2"
+    local total_burst="$3"
+
+    # 带宽分配策略：80% 高优先级，20% 低优先级
+    local high_rate=$((total_rate * 80 / 100))
+    local low_rate=$((total_rate * 20 / 100))
+
+    # Burst 计算：高优先级 2x，低优先级 1x
+    local high_burst=$((total_burst * 2 * 1024))
+    local low_burst=$((total_burst * 1024))
+    [ "$high_burst" -lt 1600 ] && high_burst=1600
+    [ "$low_burst" -lt 1600 ] && low_burst=1600
+
+    echo "  [DSCP 优先级队列] 高优先级: ${high_rate}kbit/s, 低优先级: ${low_rate}kbit/s"
+
+    # 清理旧的 filter
+    tc filter del dev "$iface" egress prio 100 2>/dev/null || true
+    tc filter del dev "$iface" egress prio 200 2>/dev/null || true
+    tc filter del dev "$iface" egress prio 65535 2>/dev/null || true
+
+    # 高优先级通道 1: DSCP EF (0xB8)
+    # TOS 字段掩码 0xfc 用于匹配 DSCP 部分（忽略 ECN 位）
+    tc filter add dev "$iface" egress prio 100 protocol ip \
+        u32 match ip tos 0xb8 0xfc \
+        action police rate "${high_rate}kbit" burst "${high_burst}" \
+        conform-exceed pass/pipe 2>/dev/null || {
+        echo "  警告: 无法添加 DSCP EF filter"
+    }
+
+    # 高优先级通道 2: DSCP CS7 (0xE0)
+    tc filter add dev "$iface" egress prio 100 protocol ip \
+        u32 match ip tos 0xe0 0xfc \
+        action police rate "${high_rate}kbit" burst "${high_burst}" \
+        conform-exceed pass/pipe 2>/dev/null || {
+        echo "  警告: 无法添加 DSCP CS7 filter"
+    }
+
+    # 低优先级通道: 所有其他流量
+    # matchall 匹配所有未被前面 filter 处理的包
+    tc filter add dev "$iface" egress prio 200 protocol all matchall \
+        action police rate "${low_rate}kbit" burst "${low_burst}" \
+        conform-exceed pass/drop 2>/dev/null || {
+        echo "  警告: 无法添加低优先级 filter"
+    }
+}
+
+# =============================================================================
+# 设置 IFB 优先级队列（clsact 兼容模式专用）
+#
+# 核心架构：使用 IFB 虚拟设备解决 HTB 与 clsact 的冲突
+#   物理接口 (clsact egress) → mirred redirect → IFB (HTB + fq_codel) → 发送
+#
+# 优势：
+#   1. 真实的排队延迟（fq_codel 产生真实 backlog）
+#   2. 完整的优先级队列（HTB 分层 + 带宽共享）
+#   3. 与 NetPredictor BPF 程序完全兼容
+#
+# 参数：
+#   $1 - 网络接口
+#   $2 - 总带宽 (kbit/s)
+#   $3 - 总 burst (KB)
+#   $4 - 队列深度 (包数)
+#   $5 - fq_codel target (ms)
+# =============================================================================
+setup_queue_ifb() {
+    local iface="$1"
+    local total_rate="$2"
+    local total_burst="$3"
+    local queue_limit="$4"
+    local queue_target="$5"
+
+    # 加载 IFB 模块并启用设备
+    if ! modprobe ifb numifbs=1 2>/dev/null; then
+        echo "  警告: IFB 模块不可用，回退到 Police Filter 模式"
+        setup_queue_dscp_aware "$iface" "$total_rate" "$total_burst"
+        return
+    fi
+
+    ip link set dev ifb0 up 2>/dev/null || {
+        echo "  错误: 无法启用 ifb0 设备"
+        return 1
+    }
+
+    # 清理 IFB 旧配置
+    tc qdisc del dev ifb0 root 2>/dev/null || true
+
+    # 在 IFB 上设置 HTB root qdisc
+    tc qdisc add dev ifb0 root handle 1: htb default 2
+
+    # 带宽分配：80% 高优先级，20% 低优先级
+    local high_rate=$((total_rate * 80 / 100))
+    local low_rate=$((total_rate * 20 / 100))
+
+    # 创建 HTB class
+    tc class add dev ifb0 parent 1: classid 1:1 htb \
+        rate "${high_rate}kbit" ceil "${high_rate}kbit" burst "${total_burst}kb"
+
+    tc class add dev ifb0 parent 1: classid 1:2 htb \
+        rate "${low_rate}kbit" ceil "${low_rate}kbit" burst "${total_burst}kb"
+
+    # 叶子队列：fq_codel（产生真实排队延迟）
+    tc qdisc add dev ifb0 parent 1:1 handle 10: fq_codel \
+        limit "$queue_limit" target "${queue_target}ms" interval 100ms flows 1024
+
+    tc qdisc add dev ifb0 parent 1:2 handle 20: fq_codel \
+        limit $((queue_limit / 4)) target "${queue_target}ms" interval 100ms flows 1024
+
+    # 在 IFB 上设置 DSCP 分类器
+    tc filter add dev ifb0 parent 1: protocol ip prio 1 \
+        u32 match ip tos 0xb8 0xfc flowid 1:1
+
+    tc filter add dev ifb0 parent 1: protocol ip prio 1 \
+        u32 match ip tos 0xe0 0xfc flowid 1:1
+
+    tc filter add dev ifb0 parent 1: protocol all prio 2 \
+        matchall flowid 1:2
+
+    # 清理物理接口旧 filter
+    tc filter del dev "$iface" egress prio 100 2>/dev/null || true
+    tc filter del dev "$iface" egress prio 200 2>/dev/null || true
+    tc filter del dev "$iface" egress prio 65535 2>/dev/null || true
+
+    # 在物理接口上设置 mirred redirect
+    tc filter add dev "$iface" egress prio 100 protocol all matchall \
+        action mirred egress redirect dev ifb0
+
+    echo "  [IFB 模式] 高优先级: ${high_rate}kbit/s, 低优先级: ${low_rate}kbit/s"
+    echo "  [IFB 模式] 队列深度: ${queue_limit} 包, target: ${queue_target}ms"
 }
 
 # =============================================================================
@@ -283,26 +421,40 @@ adjust_bandwidth() {
 
     # 检查是否使用 clsact 兼容模式
     if tc qdisc show dev "$iface" 2>/dev/null | grep -q "clsact"; then
-        # clsact 兼容模式：更新 police filter 的速率
-        # 先删除旧的，再添加新的（police 不支持 change 操作）
-        tc filter del dev "$iface" egress prio 65535 2>/dev/null || true
-        
-        # 从配置文件读取 burst 值（如果存在）
-        local burst_bytes=1600
+        # 从配置文件读取 burst 值
+        local saved_burst=1
         if [ -f "$CURRENT_CONFIG" ]; then
-            local saved_burst
             saved_burst=$(awk -F: '{print $3}' "$CURRENT_CONFIG" 2>/dev/null)
-            if [ -n "$saved_burst" ] && [ "$saved_burst" -gt 0 ] 2>/dev/null; then
-                burst_bytes=$((saved_burst * 1024))
-                [ "$burst_bytes" -lt 1600 ] && burst_bytes=1600
-            fi
+            [ -z "$saved_burst" ] && saved_burst=1
         fi
-        
-        # 重新添加 police filter
-        tc filter add dev "$iface" egress prio 65535 protocol all matchall \
-            action police rate "${effective_rate}kbit" burst "${burst_bytes}" \
-            conform-exceed pass/drop 2>/dev/null || true
-        
+
+        # 检查是否使用 IFB 模式
+        if [ -f "$CURRENT_CONFIG" ] && grep -q "ifb" "$CURRENT_CONFIG"; then
+            # IFB 模式：修改 IFB 上的 HTB class
+            local high_rate=$((effective_rate * 80 / 100))
+            local low_rate=$((effective_rate * 20 / 100))
+
+            tc class change dev ifb0 parent 1: classid 1:1 htb \
+                rate "${high_rate}kbit" ceil "${high_rate}kbit" burst "${saved_burst}kb" 2>/dev/null || true
+
+            tc class change dev ifb0 parent 1: classid 1:2 htb \
+                rate "${low_rate}kbit" ceil "${low_rate}kbit" burst "${saved_burst}kb" 2>/dev/null || true
+
+        elif [ -f "$CURRENT_CONFIG" ] && grep -q "clsact_dscp" "$CURRENT_CONFIG"; then
+            # DSCP 感知模式：重新设置多层 filter
+            setup_queue_dscp_aware "$iface" "$effective_rate" "$saved_burst"
+        else
+            # 传统单层 police 模式
+            tc filter del dev "$iface" egress prio 65535 2>/dev/null || true
+
+            local burst_bytes=$((saved_burst * 1024))
+            [ "$burst_bytes" -lt 1600 ] && burst_bytes=1600
+
+            tc filter add dev "$iface" egress prio 65535 protocol all matchall \
+                action police rate "${effective_rate}kbit" burst "${burst_bytes}" \
+                conform-exceed pass/drop 2>/dev/null || true
+        fi
+
         # 更新配置文件中的速率
         if [ -f "$CURRENT_CONFIG" ]; then
             local old_config
@@ -322,38 +474,113 @@ adjust_bandwidth() {
 # =============================================================================
 # 获取当前队列状态
 #
-# 返回格式: "backlog_bytes:backlog_packets:drops:overlimits"
+# 返回格式: "backlog_bytes:backlog_packets:drops:overlimits:high_pkts:high_drops:low_pkts:low_drops"
 #   backlog_bytes   - 当前队列积压（字节）
 #   backlog_packets - 当前队列积压（包数）
 #   drops           - 累计丢包数
 #   overlimits      - 超限次数（被限速的包数）
+#   high_pkts       - 高优先级包数（DSCP 模式）
+#   high_drops      - 高优先级丢包数（DSCP 模式）
+#   low_pkts        - 低优先级包数（DSCP 模式）
+#   low_drops       - 低优先级丢包数（DSCP 模式）
 # =============================================================================
 get_queue_stats() {
     local iface="$1"
-    
+
     local backlog_bytes=0
     local backlog_packets=0
     local drops=0
     local overlimits=0
-    
+    local high_pkts=0
+    local high_drops=0
+    local low_pkts=0
+    local low_drops=0
+
+    # 检查是否使用 IFB 模式
+    if [ -f "$CURRENT_CONFIG" ] && grep -q "ifb" "$CURRENT_CONFIG"; then
+        # IFB 模式：从 IFB 设备读取统计
+        local ifb_stats
+        ifb_stats=$(tc -s qdisc show dev ifb0 2>/dev/null)
+
+        # 从 HTB class 读取统计
+        local class1_stats
+        class1_stats=$(tc -s class show dev ifb0 classid 1:1 2>/dev/null)
+        local class2_stats
+        class2_stats=$(tc -s class show dev ifb0 classid 1:2 2>/dev/null)
+
+        # 解析高优先级统计
+        if [ -n "$class1_stats" ]; then
+            high_pkts=$(echo "$class1_stats" | sed -n 's/.*Sent [0-9]* bytes \([0-9]*\) pkt.*/\1/p')
+            high_drops=$(echo "$class1_stats" | sed -n 's/.*dropped \([0-9]*\).*/\1/p')
+        fi
+
+        # 解析低优先级统计
+        if [ -n "$class2_stats" ]; then
+            low_pkts=$(echo "$class2_stats" | sed -n 's/.*Sent [0-9]* bytes \([0-9]*\) pkt.*/\1/p')
+            low_drops=$(echo "$class2_stats" | sed -n 's/.*dropped \([0-9]*\).*/\1/p')
+        fi
+
+        # 从 fq_codel 读取 backlog
+        if [ -n "$ifb_stats" ]; then
+            backlog_bytes=$(echo "$ifb_stats" | sed -n 's/.*backlog \([0-9]*\)b.*/\1/p' | head -1)
+            backlog_packets=$(echo "$ifb_stats" | sed -n 's/.*backlog [0-9]*b \([0-9]*\)p.*/\1/p' | head -1)
+        fi
+
+        drops=$((${high_drops:-0} + ${low_drops:-0}))
+
+        echo "${backlog_bytes:-0}:${backlog_packets:-0}:${drops:-0}:${overlimits:-0}:${high_pkts:-0}:${high_drops:-0}:${low_pkts:-0}:${low_drops:-0}"
+        return
+    fi
+
     # 检查是否使用 clsact 兼容模式
     if tc qdisc show dev "$iface" 2>/dev/null | grep -q "clsact"; then
-        # clsact 兼容模式：从 police filter 获取统计
-        # tc -s filter show 会显示 police action 的统计
-        local filter_stats
-        filter_stats=$(tc -s filter show dev "$iface" egress prio 65535 2>/dev/null)
-        
-        # police 统计格式: "police ... used_sobytes X used_packets Y dropped Z"
-        if echo "$filter_stats" | grep -q "dropped"; then
-            drops=$(echo "$filter_stats" | sed -n 's/.*dropped \([0-9]*\).*/\1/p' | head -1)
+        # 检查是否使用 DSCP 感知模式
+        if [ -f "$CURRENT_CONFIG" ] && grep -q "clsact_dscp" "$CURRENT_CONFIG"; then
+            # DSCP 感知模式：收集多层 filter 统计
+            local high_stats
+            high_stats=$(tc -s filter show dev "$iface" egress prio 100 2>/dev/null)
+
+            local low_stats
+            low_stats=$(tc -s filter show dev "$iface" egress prio 200 2>/dev/null)
+
+            # 解析高优先级统计（两个 filter 的总和）
+            if [ -n "$high_stats" ]; then
+                local sent_pkts
+                sent_pkts=$(echo "$high_stats" | grep -o "Sent [0-9]* bytes [0-9]* pkt" | awk '{sum+=$4} END {print sum+0}')
+                high_pkts=$sent_pkts
+
+                local dropped
+                dropped=$(echo "$high_stats" | sed -n 's/.*dropped \([0-9]*\).*/\1/p' | awk '{sum+=$1} END {print sum+0}')
+                high_drops=$dropped
+            fi
+
+            # 解析低优先级统计
+            if [ -n "$low_stats" ]; then
+                low_pkts=$(echo "$low_stats" | grep -o "Sent [0-9]* bytes [0-9]* pkt" | awk '{print $4}')
+                low_drops=$(echo "$low_stats" | sed -n 's/.*dropped \([0-9]*\).*/\1/p' | head -1)
+            fi
+
+            # 总丢包数和超限次数
+            drops=$((high_drops + low_drops))
+            overlimits=$(echo "$low_stats" | sed -n 's/.*overlimits \([0-9]*\).*/\1/p' | head -1)
+
+            echo "0:0:${drops:-0}:${overlimits:-0}:${high_pkts:-0}:${high_drops:-0}:${low_pkts:-0}:${low_drops:-0}"
+            return
+        else
+            # 传统单层 police 模式
+            local filter_stats
+            filter_stats=$(tc -s filter show dev "$iface" egress prio 65535 2>/dev/null)
+
+            if echo "$filter_stats" | grep -q "dropped"; then
+                drops=$(echo "$filter_stats" | sed -n 's/.*dropped \([0-9]*\).*/\1/p' | head -1)
+            fi
+            if echo "$filter_stats" | grep -q "overlimits"; then
+                overlimits=$(echo "$filter_stats" | sed -n 's/.*overlimits \([0-9]*\).*/\1/p' | head -1)
+            fi
+
+            echo "0:0:${drops:-0}:${overlimits:-0}:0:0:0:0"
+            return
         fi
-        if echo "$filter_stats" | grep -q "overlimits"; then
-            overlimits=$(echo "$filter_stats" | sed -n 's/.*overlimits \([0-9]*\).*/\1/p' | head -1)
-        fi
-        
-        # police 没有 backlog 概念，返回 0
-        echo "0:0:${drops:-0}:${overlimits:-0}"
-        return
     fi
 
     # 标准 HTB 模式：解析 tc -s qdisc show 输出
@@ -376,7 +603,7 @@ get_queue_stats() {
         overlimits=$(echo "$stats" | sed -n 's/.*overlimits \([0-9]*\).*/\1/p' | head -1)
     fi
 
-    echo "${backlog_bytes:-0}:${backlog_packets:-0}:${drops:-0}:${overlimits:-0}"
+    echo "${backlog_bytes:-0}:${backlog_packets:-0}:${drops:-0}:${overlimits:-0}:0:0:0:0"
 }
 
 # =============================================================================
@@ -443,15 +670,24 @@ setup_international() {
 # =============================================================================
 cleanup_queue() {
     local iface="$1"
-    
+
+    # 清理 IFB 设备
+    if ip link show ifb0 2>/dev/null | grep -q "UP"; then
+        tc qdisc del dev ifb0 root 2>/dev/null || true
+        ip link set dev ifb0 down 2>/dev/null || true
+        echo "  [IFB] 已清理 ifb0 设备"
+    fi
+
     # 检查是否使用 clsact 兼容模式
     if tc qdisc show dev "$iface" 2>/dev/null | grep -q "clsact"; then
         # clsact 兼容模式：
-        # - 删除 police filter（prio 65535）
+        # - 删除所有 egress filter（prio 100, 200, 65535）
         # - 不删除 clsact（保护 BPF 程序）
+        tc filter del dev "$iface" egress prio 100 2>/dev/null || true
+        tc filter del dev "$iface" egress prio 200 2>/dev/null || true
         tc filter del dev "$iface" egress prio 65535 2>/dev/null || true
-        
-        echo "  [clsact 兼容模式] 已清理 police filter，clsact qdisc 保持不变"
+
+        echo "  [clsact 兼容模式] 已清理所有 filter，clsact qdisc 保持不变"
     else
         # 标准 HTB 模式：正常清理
         tc qdisc del dev "$iface" root 2>/dev/null || true

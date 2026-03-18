@@ -112,6 +112,15 @@ struct DebugStats {
 
 class Dashboard {
 public:
+    /* 输出模式枚举 */
+    enum class OutputMode {
+        SILENT,   /* 静默模式：仅启动/关闭消息 */
+        MINIMAL,  /* 最小模式：单行状态 */
+        STANDARD, /* 标准模式：优化后的仪表盘 */
+        DETAILED, /* 详细模式：标准 + 性能指标 */
+        DEBUG     /* 调试模式：详细 + 混淆矩阵 */
+    };
+
     /*
      * 刷新间隔常量
      *
@@ -208,6 +217,8 @@ private:
     std::thread render_thread_;                           /* 后台渲染线程对象 */
     int last_panel_lines_ = 0;                            /* 上次渲染的面板行数 */
     bool first_render_ = true;                            /* 是否首次渲染 */
+    OutputMode output_mode_ = OutputMode::STANDARD;       /* 当前输出模式 */
+    int refresh_interval_ms_ = REFRESH_INTERVAL_MS;       /* 刷新间隔（毫秒）*/
 
     /*
      * 速率计算所需的历史数据
@@ -249,6 +260,22 @@ public:
         if (debug_stats) {
             delete debug_stats;
             debug_stats = nullptr;
+        }
+    }
+
+    /* 设置输出模式 */
+    void set_mode(OutputMode mode) {
+        output_mode_ = mode;
+        switch (mode) {
+            case OutputMode::SILENT:
+                refresh_interval_ms_ = 0;
+                break;
+            case OutputMode::MINIMAL:
+                refresh_interval_ms_ = 5000;
+                break;
+            default:
+                refresh_interval_ms_ = 500;
+                break;
         }
     }
 
@@ -352,12 +379,21 @@ private:
      * 首先隐藏光标以避免闪烁，然后进入循环直到 running 标志被清除。
      */
     void render_loop() {
-        /* 隐藏光标，避免刷新时的视觉干扰 */
-        std::cout << "\033[?25l" << std::flush;
+        /* Silent 模式不启动渲染 */
+        if (output_mode_ == OutputMode::SILENT) {
+            return;
+        }
+
+        /* 非 Silent 模式隐藏光标 */
+        if (output_mode_ != OutputMode::MINIMAL) {
+            std::cout << "\033[?25l" << std::flush;
+        }
 
         while (running) {
             render_frame();
-            std::this_thread::sleep_for(std::chrono::milliseconds(REFRESH_INTERVAL_MS));
+            if (refresh_interval_ms_ > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(refresh_interval_ms_));
+            }
         }
     }
 
@@ -377,6 +413,51 @@ private:
      *   - \033[J    清除从当前位置到屏幕末尾的内容
      */
     void render_frame() {
+        /* 根据输出模式调用对应的渲染函数 */
+        switch (output_mode_) {
+            case OutputMode::SILENT:
+                return;
+            case OutputMode::MINIMAL:
+                render_minimal();
+                return;
+            case OutputMode::STANDARD:
+                render_standard();
+                return;
+            case OutputMode::DETAILED:
+                render_detailed();
+                return;
+            case OutputMode::DEBUG:
+                render_debug();
+                return;
+        }
+    }
+
+    /* Minimal 模式渲染：单行状态 */
+    void render_minimal() {
+        auto now = std::chrono::steady_clock::now();
+        auto uptime = std::chrono::duration_cast<std::chrono::seconds>(now - start_time_).count();
+
+        uint64_t packets = read_stat(0);
+        uint64_t tcp_flows = read_stat(1);
+        uint64_t udp_flows = read_stat(2);
+        uint64_t train = train_count.load();
+        uint64_t high_risk = high_risk_events.load();
+
+        int hours = uptime / 3600;
+        int mins = (uptime % 3600) / 60;
+        int secs = uptime % 60;
+
+        printf("\r[NetPredictor] %02d:%02d:%02d | Pkts: %s | Flows: %lu | Train: %lu | Risk: %lu%%",
+               hours, mins, secs,
+               format_number(packets).c_str(),
+               tcp_flows + udp_flows,
+               train,
+               high_risk * 100 / (train > 0 ? train : 1));
+        fflush(stdout);
+    }
+
+    /* Standard 模式渲染：优化后的仪表盘 */
+    void render_standard() {
         auto now = std::chrono::steady_clock::now();
         auto uptime = std::chrono::duration_cast<std::chrono::seconds>(now - start_time_).count();
         auto delta_time = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_update_).count();
@@ -719,6 +800,483 @@ private:
         last_panel_lines_ = current_lines;
     }
 
+    /* Detailed 模式渲染：Standard + 性能指标 */
+    void render_detailed() {
+        auto now = std::chrono::steady_clock::now();
+        auto uptime = std::chrono::duration_cast<std::chrono::seconds>(now - start_time_).count();
+        auto delta_time = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_update_).count();
+
+        uint64_t packets = 0, tcp_flows = 0, udp_flows = 0;
+        uint64_t predicted = 0, high_risk = 0, qos_applied = 0;
+        uint64_t real_loss = 0, clones_sent = 0, clones_blocked = 0;
+        uint64_t fast_skip = 0, small_skip = 0, full_path = 0;
+        uint64_t gating_fast = 0, gating_slow = 0;
+        uint64_t gating_fast_udp = 0, gating_slow_udp = 0;
+
+        if (stats_map_fd_ >= 0) {
+            read_stat(0, packets);
+            read_stat(1, tcp_flows);
+            read_stat(2, udp_flows);
+            read_stat(3, predicted);
+            read_stat(4, high_risk);
+            read_stat(5, qos_applied);
+            read_stat(6, real_loss);
+            read_stat(7, clones_sent);
+            read_stat(8, clones_blocked);
+            read_stat(9, fast_skip);
+            read_stat(10, small_skip);
+            read_stat(11, full_path);
+            read_stat(20, gating_fast);
+            read_stat(21, gating_slow);
+            read_stat(22, gating_fast_udp);
+            read_stat(23, gating_slow_udp);
+        }
+
+        uint64_t current_train = train_count.load();
+        double pps = 0, tps = 0;
+        if (delta_time > 0) {
+            pps = (packets - last_packets_) * 1000.0 / delta_time;
+            tps = (current_train - last_train_) * 1000.0 / delta_time;
+        }
+        last_packets_ = packets;
+        last_train_ = current_train;
+        last_update_ = now;
+
+        uint64_t total_path = fast_skip + small_skip + full_path;
+        double fast_ratio = total_path > 0 ? (fast_skip + small_skip) * 100.0 / total_path : 0;
+
+        int hours = uptime / 3600;
+        int mins = (uptime % 3600) / 60;
+        int secs = uptime % 60;
+
+        std::vector<std::string> lines;
+        std::ostringstream oss;
+
+        lines.push_back("┌─────────────────────────────────────────────────────┐");
+
+        if (warmup_mode.load()) {
+            int prog = warmup_progress.load();
+            oss.str(""); oss.clear();
+            oss << "│ \\033[33m>\\033[0m WARMUP   Progress: ";
+            std::string bar = "[";
+            int filled = prog * 20 / 100;
+            for (int i = 0; i < 20; i++) bar += (i < filled) ? "=" : "-";
+            bar += "]";
+            oss << bar << " " << std::setw(3) << prog << "%    │";
+            lines.push_back(oss.str());
+        } else {
+            oss.str(""); oss.clear();
+            oss << "│ \\033[32mo\\033[0m  RUNNING  Uptime: "
+                << std::setfill('0') << std::setw(2) << hours << ":"
+                << std::setw(2) << mins << ":" << std::setw(2) << secs << std::setfill(' ')
+                << "                        │";
+            lines.push_back(oss.str());
+        }
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        oss.str(""); oss.clear();
+        oss << " Traffic   Packets: " << std::setw(10) << format_number(packets)
+            << "  (" << std::setw(6) << std::fixed << std::setprecision(0) << pps << " pps)";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        oss << "           Flows:   TCP " << std::setw(5) << tcp_flows
+            << "  UDP " << std::setw(5) << udp_flows;
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        oss.str(""); oss.clear();
+        oss << " AI        Train: " << std::setw(8) << format_number(current_train)
+            << "  (" << std::setw(4) << std::fixed << std::setprecision(1) << tps << " tps)";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        oss << "           Predict: " << std::setw(8) << format_number(predicted)
+            << "  High-Risk: " << std::setw(8) << high_risk;
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        double tcp_gating_ratio = (gating_fast + gating_slow) > 0 ?
+            gating_fast * 100.0 / (gating_fast + gating_slow) : 0;
+        double udp_gating_ratio = (gating_fast_udp + gating_slow_udp) > 0 ?
+            gating_fast_udp * 100.0 / (gating_fast_udp + gating_slow_udp) : 0;
+
+        oss.str(""); oss.clear();
+        oss << " Optim     Fast-Path: " << std::setw(5) << std::fixed << std::setprecision(1)
+            << fast_ratio << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        oss << "           Gating TCP: " << std::setw(5) << std::fixed << std::setprecision(1)
+            << tcp_gating_ratio << "%  UDP: " << std::setw(5) << udp_gating_ratio << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        oss << " Action    QoS: " << std::setw(6) << qos_applied
+            << "  Clone: " << std::setw(6) << clones_sent
+            << "  Block: " << std::setw(5) << clones_blocked;
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        uint64_t loss = loss_events.load();
+        uint64_t gmiss = gating_misses.load();
+        uint64_t fuse = fuse_triggers.load();
+
+        oss.str(""); oss.clear();
+        oss << " Events    Loss: " << std::setw(5) << loss
+            << "  Gating-Miss: " << std::setw(5) << gmiss
+            << "  Fuse: " << std::setw(3) << fuse;
+        lines.push_back(make_padded_line(oss.str()));
+
+        if (fuse_active.load()) {
+            lines.push_back("│           \\033[31m!! FUSE ACTIVE - Cloning Disabled\\033[0m       │");
+        }
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        int conf = probe_confidence.load();
+        oss.str(""); oss.clear();
+        oss << " Probe     Conf: " << std::setw(3) << conf << "%"
+            << "  Congestion: " << std::setw(3) << probe_congestion.load() << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        int phase = adaptive_phase.load();
+        const char* phase_str = (phase == 0) ? "SILENT" : (phase == 1) ? "OBSERVE" : "ADAPT ";
+        int thresh = adaptive_threshold.load();
+        double miss_rate = adaptive_miss_rate_pct.load() / 100.0;
+
+        oss.str(""); oss.clear();
+        oss << " Gating    " << phase_str
+            << "  Thresh: " << std::setw(2) << thresh
+            << "  Miss: " << std::setw(5) << std::fixed << std::setprecision(1) << miss_rate << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        if (phase == 2) {
+            double target_low = adaptive_target_low_pct.load() / 100.0;
+            double target_high = adaptive_target_high_pct.load() / 100.0;
+            oss.str(""); oss.clear();
+            oss << "           Target: [" << std::setw(4) << std::fixed << std::setprecision(1)
+                << target_low << "% - " << std::setw(4) << target_high << "%]";
+            lines.push_back(make_padded_line(oss.str()));
+        }
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        int dead_zone = cm_dead_zone.load();
+        int sample_boost = cm_sample_boost.load();
+        int prec = cm_precision_pct.load();
+        int rec = cm_recall_pct.load();
+
+        oss.str(""); oss.clear();
+        oss << " CM Ctrl   DeadZone: " << std::setw(2) << dead_zone
+            << "  Boost: " << std::setw(3) << sample_boost << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        int mcc = cm_mcc_pct.load();
+        oss << "           P:" << std::setw(3) << prec
+            << "% R:" << std::setw(3) << rec
+            << "% F1:" << std::setw(3) << cm_f1_pct.load()
+            << "% MCC:" << std::setw(4) << mcc << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        oss.str(""); oss.clear();
+        oss << " Gating    TCP Fast: " << std::setw(6) << gating_fast
+            << "  Slow: " << std::setw(5) << gating_slow
+            << "  (" << std::setw(4) << std::fixed << std::setprecision(1) << tcp_gating_ratio << "%)";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        oss << "           UDP Fast: " << std::setw(6) << gating_fast_udp
+            << "  Slow: " << std::setw(5) << gating_slow_udp
+            << "  (" << std::setw(4) << std::fixed << std::setprecision(1) << udp_gating_ratio << "%)";
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("└─────────────────────────────────────────────────────┘");
+        lines.push_back("  Press Ctrl+C to stop");
+
+        int current_lines = lines.size();
+
+        if (first_render_) {
+            std::cout << "\\n\\033[J";
+        } else if (last_panel_lines_ > 0) {
+            std::cout << "\\033[" << last_panel_lines_ << "A";
+            std::cout << "\\r";
+            std::cout << "\\033[J";
+        }
+
+        for (const auto& line : lines) {
+            std::cout << line << "\\033[K\\n";
+        }
+        std::cout << std::flush;
+
+        first_render_ = false;
+        last_panel_lines_ = current_lines;
+    }
+
+    /* Debug 模式渲染：Detailed + 混淆矩阵 */
+    void render_debug() {
+        auto now = std::chrono::steady_clock::now();
+        auto uptime = std::chrono::duration_cast<std::chrono::seconds>(now - start_time_).count();
+        auto delta_time = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_update_).count();
+
+        uint64_t packets = 0, tcp_flows = 0, udp_flows = 0;
+        uint64_t predicted = 0, high_risk = 0, qos_applied = 0;
+        uint64_t real_loss = 0, clones_sent = 0, clones_blocked = 0;
+        uint64_t fast_skip = 0, small_skip = 0, full_path = 0;
+        uint64_t gating_fast = 0, gating_slow = 0;
+        uint64_t gating_fast_udp = 0, gating_slow_udp = 0;
+
+        if (stats_map_fd_ >= 0) {
+            read_stat(0, packets);
+            read_stat(1, tcp_flows);
+            read_stat(2, udp_flows);
+            read_stat(3, predicted);
+            read_stat(4, high_risk);
+            read_stat(5, qos_applied);
+            read_stat(6, real_loss);
+            read_stat(7, clones_sent);
+            read_stat(8, clones_blocked);
+            read_stat(9, fast_skip);
+            read_stat(10, small_skip);
+            read_stat(11, full_path);
+            read_stat(20, gating_fast);
+            read_stat(21, gating_slow);
+            read_stat(22, gating_fast_udp);
+            read_stat(23, gating_slow_udp);
+        }
+
+        uint64_t current_train = train_count.load();
+        double pps = 0, tps = 0;
+        if (delta_time > 0) {
+            pps = (packets - last_packets_) * 1000.0 / delta_time;
+            tps = (current_train - last_train_) * 1000.0 / delta_time;
+        }
+        last_packets_ = packets;
+        last_train_ = current_train;
+        last_update_ = now;
+
+        uint64_t total_path = fast_skip + small_skip + full_path;
+        double fast_ratio = total_path > 0 ? (fast_skip + small_skip) * 100.0 / total_path : 0;
+
+        int hours = uptime / 3600;
+        int mins = (uptime % 3600) / 60;
+        int secs = uptime % 60;
+
+        std::vector<std::string> lines;
+        std::ostringstream oss;
+
+        lines.push_back("┌─────────────────────────────────────────────────────┐");
+
+        if (warmup_mode.load()) {
+            int prog = warmup_progress.load();
+            oss.str(""); oss.clear();
+            oss << "│ \\033[33m>\\033[0m WARMUP   Progress: ";
+            std::string bar = "[";
+            int filled = prog * 20 / 100;
+            for (int i = 0; i < 20; i++) bar += (i < filled) ? "=" : "-";
+            bar += "]";
+            oss << bar << " " << std::setw(3) << prog << "%    │";
+            lines.push_back(oss.str());
+        } else {
+            oss.str(""); oss.clear();
+            oss << "│ \\033[32mo\\033[0m  RUNNING  Uptime: "
+                << std::setfill('0') << std::setw(2) << hours << ":"
+                << std::setw(2) << mins << ":" << std::setw(2) << secs << std::setfill(' ')
+                << "                        │";
+            lines.push_back(oss.str());
+        }
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        oss.str(""); oss.clear();
+        oss << " Traffic   Packets: " << std::setw(10) << format_number(packets)
+            << "  (" << std::setw(6) << std::fixed << std::setprecision(0) << pps << " pps)";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        oss << "           Flows:   TCP " << std::setw(5) << tcp_flows
+            << "  UDP " << std::setw(5) << udp_flows;
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        oss.str(""); oss.clear();
+        oss << " AI        Train: " << std::setw(8) << format_number(current_train)
+            << "  (" << std::setw(4) << std::fixed << std::setprecision(1) << tps << " tps)";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        oss << "           Predict: " << std::setw(8) << format_number(predicted)
+            << "  High-Risk: " << std::setw(8) << high_risk;
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        double tcp_gating_ratio = (gating_fast + gating_slow) > 0 ?
+            gating_fast * 100.0 / (gating_fast + gating_slow) : 0;
+        double udp_gating_ratio = (gating_fast_udp + gating_slow_udp) > 0 ?
+            gating_fast_udp * 100.0 / (gating_fast_udp + gating_slow_udp) : 0;
+
+        oss.str(""); oss.clear();
+        oss << " Optim     Fast-Path: " << std::setw(5) << std::fixed << std::setprecision(1)
+            << fast_ratio << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        oss << "           Gating TCP: " << std::setw(5) << std::fixed << std::setprecision(1)
+            << tcp_gating_ratio << "%  UDP: " << std::setw(5) << udp_gating_ratio << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        oss << " Action    QoS: " << std::setw(6) << qos_applied
+            << "  Clone: " << std::setw(6) << clones_sent
+            << "  Block: " << std::setw(5) << clones_blocked;
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        uint64_t loss = loss_events.load();
+        uint64_t gmiss = gating_misses.load();
+        uint64_t fuse = fuse_triggers.load();
+
+        oss.str(""); oss.clear();
+        oss << " Events    Loss: " << std::setw(5) << loss
+            << "  Gating-Miss: " << std::setw(5) << gmiss
+            << "  Fuse: " << std::setw(3) << fuse;
+        lines.push_back(make_padded_line(oss.str()));
+
+        if (fuse_active.load()) {
+            lines.push_back("│           \\033[31m!! FUSE ACTIVE - Cloning Disabled\\033[0m       │");
+        }
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        int conf = probe_confidence.load();
+        oss.str(""); oss.clear();
+        oss << " Probe     Conf: " << std::setw(3) << conf << "%"
+            << "  Congestion: " << std::setw(3) << probe_congestion.load() << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        int phase = adaptive_phase.load();
+        const char* phase_str = (phase == 0) ? "SILENT" : (phase == 1) ? "OBSERVE" : "ADAPT ";
+        int thresh = adaptive_threshold.load();
+        double miss_rate = adaptive_miss_rate_pct.load() / 100.0;
+
+        oss.str(""); oss.clear();
+        oss << " Gating    " << phase_str
+            << "  Thresh: " << std::setw(2) << thresh
+            << "  Miss: " << std::setw(5) << std::fixed << std::setprecision(1) << miss_rate << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        if (phase == 2) {
+            double target_low = adaptive_target_low_pct.load() / 100.0;
+            double target_high = adaptive_target_high_pct.load() / 100.0;
+            oss.str(""); oss.clear();
+            oss << "           Target: [" << std::setw(4) << std::fixed << std::setprecision(1)
+                << target_low << "% - " << std::setw(4) << target_high << "%]";
+            lines.push_back(make_padded_line(oss.str()));
+        }
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        int dead_zone = cm_dead_zone.load();
+        int sample_boost = cm_sample_boost.load();
+        int prec = cm_precision_pct.load();
+        int rec = cm_recall_pct.load();
+
+        oss.str(""); oss.clear();
+        oss << " CM Ctrl   DeadZone: " << std::setw(2) << dead_zone
+            << "  Boost: " << std::setw(3) << sample_boost << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        int mcc = cm_mcc_pct.load();
+        oss << "           P:" << std::setw(3) << prec
+            << "% R:" << std::setw(3) << rec
+            << "% F1:" << std::setw(3) << cm_f1_pct.load()
+            << "% MCC:" << std::setw(4) << mcc << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        oss.str(""); oss.clear();
+        oss << " Gating    TCP Fast: " << std::setw(6) << gating_fast
+            << "  Slow: " << std::setw(5) << gating_slow
+            << "  (" << std::setw(4) << std::fixed << std::setprecision(1) << tcp_gating_ratio << "%)";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        oss << "           UDP Fast: " << std::setw(6) << gating_fast_udp
+            << "  Slow: " << std::setw(5) << gating_slow_udp
+            << "  (" << std::setw(4) << std::fixed << std::setprecision(1) << udp_gating_ratio << "%)";
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        uint64_t tp = 0, fp = 0, tn = 0, fn = 0;
+        if (stats_map_fd_ >= 0) {
+            read_stat(26, tp);
+            read_stat(27, fp);
+            read_stat(28, tn);
+            read_stat(29, fn);
+        }
+
+        uint64_t total = tp + fp + tn + fn;
+        double accuracy = total > 0 ? (tp + tn) * 100.0 / total : 0;
+        double precision = (tp + fp) > 0 ? tp * 100.0 / (tp + fp) : 0;
+        double recall = (tp + fn) > 0 ? tp * 100.0 / (tp + fn) : 0;
+        double f1 = (precision + recall) > 0 ? 2 * precision * recall / (precision + recall) : 0;
+
+        lines.push_back(" Confusion Matrix");
+
+        oss.str(""); oss.clear();
+        oss << "           TP: " << std::setw(4) << tp << "  FP: " << std::setw(4) << fp;
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        oss << "           TN: " << std::setw(4) << tn << "  FN: " << std::setw(4) << fn;
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        oss << " Metrics   Acc: " << std::setw(4) << std::fixed << std::setprecision(1) << accuracy << "%"
+            << "  P: " << std::setw(4) << precision << "%"
+            << "  R: " << std::setw(4) << recall << "%"
+            << "  F1: " << std::setw(4) << f1 << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("└─────────────────────────────────────────────────────┘");
+        lines.push_back("  Press Ctrl+C to stop");
+
+        int current_lines = lines.size();
+
+        if (first_render_) {
+            std::cout << "\\n\\033[J";
+        } else if (last_panel_lines_ > 0) {
+            std::cout << "\\033[" << last_panel_lines_ << "A";
+            std::cout << "\\r";
+            std::cout << "\\033[J";
+        }
+
+        for (const auto& line : lines) {
+            std::cout << line << "\\033[K\\n";
+        }
+        std::cout << std::flush;
+
+        first_render_ = false;
+        last_panel_lines_ = current_lines;
+    }
+
     /*
      * make_padded_line - 生成填充到固定宽度的行
      *
@@ -739,6 +1297,12 @@ private:
      */
     void read_stat(uint32_t key, uint64_t& value) {
         bpf_map_lookup_elem(stats_map_fd_, &key, &value);
+    }
+
+    uint64_t read_stat(uint32_t key) {
+        uint64_t value = 0;
+        bpf_map_lookup_elem(stats_map_fd_, &key, &value);
+        return value;
     }
 
     /*

@@ -108,10 +108,10 @@ show_causal_status() {
     # 获取队列统计（仅上行）
     local egress_stats
     egress_stats=$(get_queue_stats "$INTERFACE")
-    
-    # 解析统计数据
-    local backlog_bytes backlog_pkts drops overlimits
-    IFS=':' read -r backlog_bytes backlog_pkts drops overlimits <<< "$egress_stats"
+
+    # 解析统计数据（包含 DSCP 统计）
+    local backlog_bytes backlog_pkts drops overlimits high_pkts high_drops low_pkts low_drops
+    IFS=':' read -r backlog_bytes backlog_pkts drops overlimits high_pkts high_drops low_pkts low_drops <<< "$egress_stats"
 
     # 计算队列延迟
     local queue_delay_us
@@ -164,6 +164,21 @@ show_causal_status() {
     printf "║  队列:   %6d 包    [%s]  积压: %d 字节                   ║\n" "$backlog_pkts" "$queue_bar" "$backlog_bytes"
     printf "║  排队延迟: %4d ms     丢包: %d 包     超限: %d 次                  ║\n" "$queue_delay_ms" "$drops" "$overlimits"
 
+    # DSCP 优先级队列统计（如果启用）
+    if [ "$high_pkts" -gt 0 ] || [ "$low_pkts" -gt 0 ]; then
+        echo "╠══════════════════════════════════════════════════════════════════════╣"
+        echo "║                    DSCP 优先级队列统计                                ║"
+        echo "╠══════════════════════════════════════════════════════════════════════╣"
+
+        local total_pkts=$((high_pkts + low_pkts))
+        local qos_ratio=0
+        [ "$total_pkts" -gt 0 ] && qos_ratio=$((high_pkts * 100 / total_pkts))
+
+        printf "║ 高优先级 (EF/CS7): %8d 包  丢弃: %6d                          ║\n" "$high_pkts" "$high_drops"
+        printf "║ 低优先级 (BE):     %8d 包  丢弃: %6d                          ║\n" "$low_pkts" "$low_drops"
+        printf "║ QoS 生效率:        %3d%%                                              ║\n" "$qos_ratio"
+    fi
+
     echo "╠══════════════════════════════════════════════════════════════════════╣"
 
     # 状态指示器
@@ -205,10 +220,10 @@ show_markov_causal_status() {
     # 获取队列统计（仅上行）
     local egress_stats
     egress_stats=$(get_queue_stats "$INTERFACE")
-    
-    # 解析统计数据
-    local backlog_bytes backlog_pkts drops overlimits
-    IFS=':' read -r backlog_bytes backlog_pkts drops overlimits <<< "$egress_stats"
+
+    # 解析统计数据（包含 DSCP 统计）
+    local backlog_bytes backlog_pkts drops overlimits high_pkts high_drops low_pkts low_drops
+    IFS=':' read -r backlog_bytes backlog_pkts drops overlimits high_pkts high_drops low_pkts low_drops <<< "$egress_stats"
 
     # 计算有效瓶颈带宽
     local effective_bw=$((bottleneck_kbit * bw_factor / 100))
@@ -288,6 +303,21 @@ show_markov_causal_status() {
     printf "║  服务率: %6d kbps  (有效瓶颈: %6d kbps)                       ║\n" "$bottleneck_kbit" "$effective_bw"
     printf "║  队列:   %6d 包    [%s]  积压: %d 字节                   ║\n" "$backlog_pkts" "$queue_bar" "$backlog_bytes"
     printf "║  排队延迟: %4d ms     丢包: %d 包     超限: %d 次                  ║\n" "$queue_delay_ms" "$drops" "$overlimits"
+
+    # DSCP 优先级队列统计（如果启用）
+    if [ "$high_pkts" -gt 0 ] || [ "$low_pkts" -gt 0 ]; then
+        echo "╠══════════════════════════════════════════════════════════════════════╣"
+        echo "║                    DSCP 优先级队列统计                                ║"
+        echo "╠══════════════════════════════════════════════════════════════════════╣"
+
+        local total_pkts=$((high_pkts + low_pkts))
+        local qos_ratio=0
+        [ "$total_pkts" -gt 0 ] && qos_ratio=$((high_pkts * 100 / total_pkts))
+
+        printf "║ 高优先级 (EF/CS7): %8d 包  丢弃: %6d                          ║\n" "$high_pkts" "$high_drops"
+        printf "║ 低优先级 (BE):     %8d 包  丢弃: %6d                          ║\n" "$low_pkts" "$low_drops"
+        printf "║ QoS 生效率:        %3d%%                                              ║\n" "$qos_ratio"
+    fi
 
     echo "╠══════════════════════════════════════════════════════════════════════╣"
 

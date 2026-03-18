@@ -1402,13 +1402,27 @@ int main(int argc, char *argv[]) {
 
     /* 命令行参数解析 */
     const char *ifname = "eth0";
+    Dashboard::OutputMode output_mode = Dashboard::OutputMode::STANDARD;
+
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--debug") == 0) {
             g_debug_mode = true;
+            output_mode = Dashboard::OutputMode::DEBUG;
+        } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--silent") == 0) {
+            output_mode = Dashboard::OutputMode::SILENT;
+        } else if (strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--minimal") == 0) {
+            output_mode = Dashboard::OutputMode::MINIMAL;
+        } else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--detailed") == 0) {
+            output_mode = Dashboard::OutputMode::DETAILED;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            std::cout << "Usage: " << argv[0] << " [INTERFACE] [--debug]\n"
-                      << "  INTERFACE   Network interface (default: eth0)\n"
-                      << "  --debug     Enable debug mode with accuracy stats\n";
+            std::cout << "Usage: " << argv[0] << " [INTERFACE] [OPTIONS]\n"
+                      << "  INTERFACE   Network interface (default: eth0)\n\n"
+                      << "Output Modes:\n"
+                      << "  -s, --silent    Silent mode (startup/shutdown only)\n"
+                      << "  -m, --minimal   Minimal mode (single line status)\n"
+                      << "  (default)       Standard mode (optimized dashboard)\n"
+                      << "  -d, --detailed  Detailed mode (standard + performance)\n"
+                      << "  --debug         Debug mode (detailed + confusion matrix)\n";
             return 0;
         } else {
             ifname = argv[i];
@@ -1419,9 +1433,15 @@ int main(int argc, char *argv[]) {
     g_ifname[sizeof(g_ifname) - 1] = '\0';
 
     atexit(atexit_handler);
-    Dashboard::print_banner(ifname);
-    if (g_debug_mode) {
-        std::cout << " \033[33m[DEBUG MODE ENABLED]\033[0m\n" << std::flush;
+
+    /* 非 Silent 模式显示 Banner */
+    if (output_mode != Dashboard::OutputMode::SILENT) {
+        Dashboard::print_banner(ifname);
+        if (g_debug_mode) {
+            std::cout << " \033[33m[DEBUG MODE ENABLED]\033[0m\n" << std::flush;
+        }
+    } else {
+        std::cout << "[+] NetPredictor started on " << ifname << std::endl;
     }
 
     /* 阶段2: 加载 eBPF 程序 */
@@ -1477,11 +1497,30 @@ int main(int argc, char *argv[]) {
     /* 阶段4: 初始化配置和权重 */
     int key = 0;
 
+    /* 根据输出模式设置统计级别 */
+    int stats_level = STATS_LEVEL_STANDARD;
+    switch (output_mode) {
+        case Dashboard::OutputMode::SILENT:
+        case Dashboard::OutputMode::MINIMAL:
+            stats_level = STATS_LEVEL_MINIMAL;
+            break;
+        case Dashboard::OutputMode::STANDARD:
+            stats_level = STATS_LEVEL_STANDARD;
+            break;
+        case Dashboard::OutputMode::DETAILED:
+            stats_level = STATS_LEVEL_DETAILED;
+            break;
+        case Dashboard::OutputMode::DEBUG:
+            stats_level = STATS_LEVEL_DEBUG;
+            break;
+    }
+
     struct control_policy policy = {
         .action_mode = ACTION_QOS_VIP,
         .threshold_high = 60,
         .enable_ai = 1,
-        .sample_rate = WARMUP_SAMPLE_RATE
+        .sample_rate = WARMUP_SAMPLE_RATE,
+        .stats_level = stats_level
     };
 
     if (bpf_map_update_elem(policy_map_fd, &key, &policy, BPF_ANY) != 0) {
@@ -1621,6 +1660,7 @@ int main(int argc, char *argv[]) {
 
     /* 创建并启动 Dashboard（在所有初始化消息之后）*/
     g_dashboard = std::make_unique<Dashboard>(ifname, stats_map_fd);
+    g_dashboard->set_mode(output_mode);
     g_dashboard->warmup_mode = warmup_mode;
     g_dashboard->warmup_progress = warmup_mode ? 0 : 100;
     if (g_debug_mode) {

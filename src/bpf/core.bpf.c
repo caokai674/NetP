@@ -1177,9 +1177,13 @@ int net_predictor(struct __sk_buff *skb) {
         if (no_loss && small_deviation && stable_trend) {
             use_fast_path = 1;
             is_fast_path_flag = 1;
-            update_stat(STAT_GATING_FAST_PATH);
+            if (p->stats_level >= STATS_LEVEL_DETAILED) {
+                update_stat(STAT_GATING_FAST_PATH);
+            }
         } else {
-            update_stat(STAT_GATING_SLOW_PATH);
+            if (p->stats_level >= STATS_LEVEL_DETAILED) {
+                update_stat(STAT_GATING_SLOW_PATH);
+            }
         }
     } else {
         /* UDP 门控：借助侧信道探测的全局拥塞信息
@@ -1209,13 +1213,19 @@ int net_predictor(struct __sk_buff *skb) {
                 small_deviation && stable_trend && low_history_risk) {
                 use_fast_path = 1;
                 is_fast_path_flag = 1;
-                update_stat(STAT_UDP_GATING_FAST_PATH);
+                if (p->stats_level >= STATS_LEVEL_DETAILED) {
+                    update_stat(STAT_UDP_GATING_FAST_PATH);
+                }
             } else {
-                update_stat(STAT_UDP_GATING_SLOW_PATH);
+                if (p->stats_level >= STATS_LEVEL_DETAILED) {
+                    update_stat(STAT_UDP_GATING_SLOW_PATH);
+                }
             }
         } else {
             /* probe_map 未初始化，保守处理走慢速路径 */
-            update_stat(STAT_UDP_GATING_SLOW_PATH);
+            if (p->stats_level >= STATS_LEVEL_DETAILED) {
+                update_stat(STAT_UDP_GATING_SLOW_PATH);
+            }
         }
     }
 
@@ -1585,8 +1595,9 @@ data_report:
      * 只统计有明确真实标签的 TCP 样本（ground_truth != -1）
      * 预测阈值：与实际动作执行一致，使用 smooth_risk >= dynamic_dead_zone
      * 无论快速路径还是慢速路径都会执行统计
+     * 仅在 stats_level >= 3 时收集
      */
-    if (is_tcp && ground_truth != -1) {
+    if (p->stats_level >= STATS_LEVEL_DEBUG && is_tcp && ground_truth != -1) {
         int predicted_high = (ctx->smooth_risk >= dynamic_dead_zone);
         int actual_loss = (ground_truth == 1);
 
