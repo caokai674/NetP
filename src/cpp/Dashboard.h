@@ -259,6 +259,27 @@ public:
      * ---------------------------------------------------------------------- */
     DebugStats* debug_stats{nullptr};             /* 调试统计数据指针 */
 
+    /* ----------------------------------------------------------------------
+     * TC 队列统计结构
+     *
+     * 存储从 TC (Traffic Control) 队列读取的统计数据，用于整合展示
+     * 内核态 eBPF 统计和网络队列效果，建立完整的因果链
+     * ---------------------------------------------------------------------- */
+    struct TCQueueStats {
+        uint64_t backlog_bytes = 0;      /* 队列积压字节数 */
+        uint64_t backlog_packets = 0;    /* 队列积压包数 */
+        uint64_t drops = 0;              /* 累计丢包数 */
+        uint64_t overlimits = 0;         /* 超限次数 */
+        uint64_t high_pkts = 0;          /* 高优先级包数（DSCP模式）*/
+        uint64_t high_drops = 0;         /* 高优先级丢包数 */
+        uint64_t low_pkts = 0;           /* 低优先级包数 */
+        uint64_t low_drops = 0;          /* 低优先级丢包数 */
+        bool has_dscp_stats = false;     /* 是否有DSCP统计 */
+    };
+
+    TCQueueStats tc_stats_;              /* TC队列统计数据 */
+    uint64_t last_tc_drops_ = 0;         /* 上次TC丢包数（用于计算速率）*/
+
 private:
     /* ----------------------------------------------------------------------
      * 私有成员变量
@@ -795,6 +816,34 @@ private:
             << "% MCC:" << std::setw(4) << mcc << "%";
         lines.push_back(make_padded_line(oss.str()));
 
+        /* TC队列统计面板 */
+        read_tc_stats();
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+        lines.push_back("│ \033[36m[TC Queue]\033[0m                                         │");
+
+        oss.str(""); oss.clear();
+        oss << " Queue     Backlog: " << std::setw(5) << tc_stats_.backlog_packets
+            << " pkts  Drops: " << std::setw(6) << tc_stats_.drops;
+        lines.push_back(make_padded_line(oss.str()));
+
+        if (tc_stats_.has_dscp_stats) {
+            uint64_t total_pkts = tc_stats_.high_pkts + tc_stats_.low_pkts;
+            double high_ratio = total_pkts > 0 ? tc_stats_.high_pkts * 100.0 / total_pkts : 0;
+
+            oss.str(""); oss.clear();
+            oss << " DSCP      High: " << std::setw(7) << format_number(tc_stats_.high_pkts)
+                << "  Low: " << std::setw(7) << format_number(tc_stats_.low_pkts)
+                << " (" << std::setw(4) << std::fixed << std::setprecision(1) << high_ratio << "%)";
+            lines.push_back(make_padded_line(oss.str()));
+
+            if (tc_stats_.high_drops > 0 || tc_stats_.low_drops > 0) {
+                oss.str(""); oss.clear();
+                oss << "           H-Drop: " << std::setw(5) << tc_stats_.high_drops
+                    << "  L-Drop: " << std::setw(5) << tc_stats_.low_drops;
+                lines.push_back(make_padded_line(oss.str()));
+            }
+        }
+
         /* 调试面板（仅 debug 模式显示）*/
         if (debug_stats) {
             lines.push_back("├─────────────────────────────────────────────────────┤");
@@ -1091,6 +1140,35 @@ private:
 
         lines.push_back("├─────────────────────────────────────────────────────┤");
 
+        /* TC队列统计面板 */
+        read_tc_stats();
+        lines.push_back("│ \033[36m[TC Queue]\033[0m                                         │");
+
+        oss.str(""); oss.clear();
+        oss << " Queue     Backlog: " << std::setw(5) << tc_stats_.backlog_packets
+            << " pkts  Drops: " << std::setw(6) << tc_stats_.drops;
+        lines.push_back(make_padded_line(oss.str()));
+
+        if (tc_stats_.has_dscp_stats) {
+            uint64_t total_pkts = tc_stats_.high_pkts + tc_stats_.low_pkts;
+            double high_ratio = total_pkts > 0 ? tc_stats_.high_pkts * 100.0 / total_pkts : 0;
+
+            oss.str(""); oss.clear();
+            oss << " DSCP      High: " << std::setw(7) << format_number(tc_stats_.high_pkts)
+                << "  Low: " << std::setw(7) << format_number(tc_stats_.low_pkts)
+                << " (" << std::setw(4) << std::fixed << std::setprecision(1) << high_ratio << "%)";
+            lines.push_back(make_padded_line(oss.str()));
+
+            if (tc_stats_.high_drops > 0 || tc_stats_.low_drops > 0) {
+                oss.str(""); oss.clear();
+                oss << "           H-Drop: " << std::setw(5) << tc_stats_.high_drops
+                    << "  L-Drop: " << std::setw(5) << tc_stats_.low_drops;
+                lines.push_back(make_padded_line(oss.str()));
+            }
+        }
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
         oss.str(""); oss.clear();
         oss << " Gating    TCP Fast: " << std::setw(6) << gating_fast
             << "  Slow: " << std::setw(5) << gating_slow
@@ -1310,6 +1388,35 @@ private:
             << "% F1:" << std::setw(3) << cm_f1_pct.load()
             << "% MCC:" << std::setw(4) << mcc << "%";
         lines.push_back(make_padded_line(oss.str()));
+
+        lines.push_back("├─────────────────────────────────────────────────────┤");
+
+        /* TC队列统计面板 */
+        read_tc_stats();
+        lines.push_back("│ \033[36m[TC Queue]\033[0m                                         │");
+
+        oss.str(""); oss.clear();
+        oss << " Queue     Backlog: " << std::setw(5) << tc_stats_.backlog_packets
+            << " pkts  Drops: " << std::setw(6) << tc_stats_.drops;
+        lines.push_back(make_padded_line(oss.str()));
+
+        if (tc_stats_.has_dscp_stats) {
+            uint64_t total_pkts = tc_stats_.high_pkts + tc_stats_.low_pkts;
+            double high_ratio = total_pkts > 0 ? tc_stats_.high_pkts * 100.0 / total_pkts : 0;
+
+            oss.str(""); oss.clear();
+            oss << " DSCP      High: " << std::setw(7) << format_number(tc_stats_.high_pkts)
+                << "  Low: " << std::setw(7) << format_number(tc_stats_.low_pkts)
+                << " (" << std::setw(4) << std::fixed << std::setprecision(1) << high_ratio << "%)";
+            lines.push_back(make_padded_line(oss.str()));
+
+            if (tc_stats_.high_drops > 0 || tc_stats_.low_drops > 0) {
+                oss.str(""); oss.clear();
+                oss << "           H-Drop: " << std::setw(5) << tc_stats_.high_drops
+                    << "  L-Drop: " << std::setw(5) << tc_stats_.low_drops;
+                lines.push_back(make_padded_line(oss.str()));
+            }
+        }
 
         lines.push_back("├─────────────────────────────────────────────────────┤");
 
@@ -1639,6 +1746,90 @@ private:
             else std::cout << "░";
         }
         std::cout << "]";
+    }
+
+    /*
+     * read_tc_stats - 读取TC队列统计数据
+     *
+     * 执行tc命令读取队列统计，支持标准HTB模式和IFB模式
+     */
+    void read_tc_stats() {
+        tc_stats_ = TCQueueStats();
+
+        FILE* fp = popen("tc qdisc show dev ifb0 2>/dev/null | grep -q htb && echo 'ifb'", "r");
+        if (fp) {
+            char buf[16] = {0};
+            if (fgets(buf, sizeof(buf), fp) && strstr(buf, "ifb")) {
+                pclose(fp);
+                read_tc_stats_ifb();
+                return;
+            }
+            pclose(fp);
+        }
+
+        std::string cmd = "tc -s qdisc show dev " + ifname_ + " 2>/dev/null";
+        fp = popen(cmd.c_str(), "r");
+        if (!fp) return;
+
+        char line[256];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strstr(line, "backlog")) {
+                sscanf(line, " backlog %lub %lup", &tc_stats_.backlog_bytes, &tc_stats_.backlog_packets);
+            }
+            if (strstr(line, "dropped")) {
+                sscanf(line, " dropped %lu, overlimits %lu", &tc_stats_.drops, &tc_stats_.overlimits);
+            }
+        }
+        pclose(fp);
+    }
+
+    /*
+     * read_tc_stats_ifb - 读取IFB模式的TC统计
+     */
+    void read_tc_stats_ifb() {
+        tc_stats_.has_dscp_stats = true;
+
+        FILE* fp = popen("tc -s class show dev ifb0 classid 1:1 2>/dev/null", "r");
+        if (fp) {
+            char line[256];
+            while (fgets(line, sizeof(line), fp)) {
+                if (strstr(line, "Sent") && strstr(line, "bytes")) {
+                    sscanf(line, " Sent %*u bytes %lu pkt", &tc_stats_.high_pkts);
+                }
+                if (strstr(line, "dropped")) {
+                    sscanf(line, " dropped %lu", &tc_stats_.high_drops);
+                }
+            }
+            pclose(fp);
+        }
+
+        fp = popen("tc -s class show dev ifb0 classid 1:2 2>/dev/null", "r");
+        if (fp) {
+            char line[256];
+            while (fgets(line, sizeof(line), fp)) {
+                if (strstr(line, "Sent") && strstr(line, "bytes")) {
+                    sscanf(line, " Sent %*u bytes %lu pkt", &tc_stats_.low_pkts);
+                }
+                if (strstr(line, "dropped")) {
+                    sscanf(line, " dropped %lu", &tc_stats_.low_drops);
+                }
+            }
+            pclose(fp);
+        }
+
+        fp = popen("tc -s qdisc show dev ifb0 2>/dev/null", "r");
+        if (fp) {
+            char line[256];
+            while (fgets(line, sizeof(line), fp)) {
+                if (strstr(line, "backlog")) {
+                    sscanf(line, " backlog %lub %lup", &tc_stats_.backlog_bytes, &tc_stats_.backlog_packets);
+                    break;
+                }
+            }
+            pclose(fp);
+        }
+
+        tc_stats_.drops = tc_stats_.high_drops + tc_stats_.low_drops;
     }
 
     /*
