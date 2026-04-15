@@ -1,191 +1,244 @@
 #!/bin/bash
 # =============================================================================
 # NetPredictor A/B 对照测试框架
-#
-# 功能：自动化对比有/无 NetPredictor 的性能差异
-#
-# 使用方法：
-#   sudo ./scripts/netsim_ab_test.sh [接口] [场景] [时长]
-#
-# 示例：
-#   sudo ./scripts/netsim_ab_test.sh eth0 progressive 60
 # =============================================================================
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$ROOT_DIR/scripts/demo/common.sh"
 
-# 加载模块
-source "$SCRIPT_DIR/netsim/config.sh"
-source "$SCRIPT_DIR/netsim/queue.sh"
+INTERFACE="lo"
+SCENARIO="progressive"
+DURATION=60
+TARGET=""
+PROFILE=""
+WARMUP=20
+STARTUP_MODE="warm"
+SAVE_DIR=""
+CAPTURE_DSCP="auto"
+WEIGHT_FILE="/var/netpredictor/weights.bin"
+BACKUP_WEIGHT_FILE=""
+WEIGHT_EXISTED=0
 
-# =============================================================================
-# 参数解析
-# =============================================================================
-INTERFACE="${1:-lo}"
-SCENARIO="${2:-progressive}"
-DURATION="${3:-60}"
+usage() {
+    cat <<HELP
+用法:
+  $0 [接口] [场景] [时长] --target HOST [--profile PROFILE] [--warmup SEC] [--startup-mode warm|cold] [--save-dir DIR] [--capture-dscp auto|on|off]
 
-if [[ "$1" == "--help" ]] || [[ "$1" == "-h" ]]; then
-    echo "用法: $0 [接口] [场景] [时长]"
-    echo ""
-    echo "功能: A/B 对照测试，对比有/无 NetPredictor 的性能差异"
-    echo ""
-    echo "参数:"
-    echo "  接口    网络接口名 (默认: lo)"
-    echo "  场景    测试场景 (默认: progressive)"
-    echo "  时长    每组测试时长（秒）(默认: 60)"
-    echo ""
-    echo "示例:"
-    echo "  sudo $0 eth0 progressive 60"
-    exit 0
-fi
-
-# 结果文件
-BASELINE_RESULT="/tmp/netpredictor_baseline_$$.txt"
-TREATMENT_RESULT="/tmp/netpredictor_treatment_$$.txt"
-
-# =============================================================================
-# 运行对照组（无 NetPredictor）
-# =============================================================================
-run_baseline() {
-    echo "=========================================="
-    echo "运行对照组（无 NetPredictor）"
-    echo "=========================================="
-
-    # 确保 NetPredictor 未运行
-    pkill -9 netpredictor 2>/dev/null || true
-    sleep 2
-
-    # 启动网络模拟器
-    "$SCRIPT_DIR/netsim_causal.sh" "$INTERFACE" 5 "$DURATION" "$SCENARIO" &
-    local sim_pid=$!
-
-    # 等待测试完成
-    sleep "$DURATION"
-
-    # 收集统计
-    local stats
-    stats=$(get_queue_stats "$INTERFACE")
-    echo "$stats" > "$BASELINE_RESULT"
-
-    # 清理
-    kill $sim_pid 2>/dev/null || true
-    cleanup_queue "$INTERFACE"
-
-    echo "对照组测试完成"
+示例:
+  sudo $0 eth0 demo_predictive 70 --target 192.168.1.10 --warmup 20 --startup-mode warm
+HELP
 }
 
-# =============================================================================
-# 运行实验组（有 NetPredictor）
-# =============================================================================
-run_treatment() {
-    echo "=========================================="
-    echo "运行实验组（有 NetPredictor）"
-    echo "=========================================="
+scenario_to_profile() {
+    case "$1" in
+        demo_qos) echo "qos" ;;
+        demo_defense) echo "defense" ;;
+        *) echo "predictive" ;;
+    esac
+}
 
-    # 启动 NetPredictor
-    if [ -f "$SCRIPT_DIR/../netpredictor" ]; then
-        "$SCRIPT_DIR/../netpredictor" "$INTERFACE" &
-        local np_pid=$!
-        sleep 2
+parse_args() {
+    local positional=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --target) TARGET="$2"; shift 2 ;;
+            --profile) PROFILE="$2"; shift 2 ;;
+            --warmup) WARMUP="$2"; shift 2 ;;
+            --startup-mode) STARTUP_MODE="$2"; shift 2 ;;
+            --save-dir) SAVE_DIR="$2"; shift 2 ;;
+            --capture-dscp) CAPTURE_DSCP="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            --*) fail "未知参数: $1" ;;
+            *) positional+=("$1"); shift ;;
+        esac
+    done
+
+    [ ${#positional[@]} -ge 1 ] && INTERFACE="${positional[0]}"
+    [ ${#positional[@]} -ge 2 ] && SCENARIO="${positional[1]}"
+    [ ${#positional[@]} -ge 3 ] && DURATION="${positional[2]}"
+
+    [ -n "$TARGET" ] || fail "必须指定 --target"
+    [[ "$WARMUP" =~ ^[0-9]+$ ]] || fail "--warmup 必须为数字"
+    [[ "$DURATION" =~ ^[0-9]+$ ]] || fail "时长必须为数字"
+
+    if [ -z "$PROFILE" ]; then
+        PROFILE=$(scenario_to_profile "$SCENARIO")
+    fi
+    if [ -z "$SAVE_DIR" ]; then
+        SAVE_DIR=$(default_save_dir "ab_${SCENARIO}")
+    fi
+    case "$STARTUP_MODE" in
+        warm|cold) ;;
+        *) fail "--startup-mode 仅支持 warm|cold" ;;
+    esac
+}
+
+cleanup_all() {
+    local code=$?
+    pkill -9 -f "${ROOT_DIR}/netpredictor" 2>/dev/null || true
+    cleanup_queue "$INTERFACE" 2>/dev/null || true
+    restore_weights
+    exit "$code"
+}
+
+prepare_cold_weights() {
+    if [ "$STARTUP_MODE" != "cold" ]; then
+        return
+    fi
+
+    BACKUP_WEIGHT_FILE="$SAVE_DIR/weights.bin.bak"
+    if [ -f "$WEIGHT_FILE" ]; then
+        WEIGHT_EXISTED=1
+        cp "$WEIGHT_FILE" "$BACKUP_WEIGHT_FILE"
+        rm -f "$WEIGHT_FILE"
     else
-        echo "错误: 找不到 netpredictor 可执行文件"
-        exit 1
+        WEIGHT_EXISTED=0
     fi
-
-    # 启动网络模拟器
-    "$SCRIPT_DIR/netsim_causal.sh" "$INTERFACE" 5 "$DURATION" "$SCENARIO" &
-    local sim_pid=$!
-
-    # 等待测试完成
-    sleep "$DURATION"
-
-    # 收集统计
-    local stats
-    stats=$(get_queue_stats "$INTERFACE")
-    echo "$stats" > "$TREATMENT_RESULT"
-
-    # 清理
-    kill $sim_pid 2>/dev/null || true
-    kill $np_pid 2>/dev/null || true
-    cleanup_queue "$INTERFACE"
-
-    echo "实验组测试完成"
 }
 
-# =============================================================================
-# 对比结果
-# =============================================================================
+restore_weights() {
+    if [ "$STARTUP_MODE" != "cold" ]; then
+        return
+    fi
+
+    if [ "$WEIGHT_EXISTED" -eq 1 ] && [ -f "$BACKUP_WEIGHT_FILE" ]; then
+        cp "$BACKUP_WEIGHT_FILE" "$WEIGHT_FILE"
+    elif [ "$WEIGHT_EXISTED" -eq 0 ]; then
+        rm -f "$WEIGHT_FILE"
+    fi
+}
+
+run_phase() {
+    local label="$1"
+    local phase_dir="$SAVE_DIR/$label"
+    ensure_dir "$phase_dir"
+    ensure_dir "$phase_dir/traffic"
+
+    log_info "[$label] 预检查远端 iperf3"
+    "$ROOT_DIR/scripts/demo/traffic.sh" --interface "$INTERFACE" --target "$TARGET" --duration 3 --profile "$PROFILE" --out-dir "$phase_dir/traffic" --precheck-only
+
+    local np_pid=""
+    if [ "$label" = "treatment" ]; then
+        log_info "[$label] 启动 NetPredictor"
+        (
+            cd "$ROOT_DIR"
+            ./netpredictor "$INTERFACE" --silent >"$phase_dir/netpredictor.log" 2>&1
+        ) &
+        np_pid=$!
+        sleep 2
+        kill -0 "$np_pid" 2>/dev/null || fail "[$label] netpredictor 启动失败"
+
+        if [ "$WARMUP" -gt 0 ]; then
+            log_info "[$label] 热身 ${WARMUP}s"
+            sleep "$WARMUP"
+        fi
+    else
+        pkill -9 -f "${ROOT_DIR}/netpredictor" 2>/dev/null || true
+        sleep 1
+    fi
+
+    log_info "[$label] 启动指标采样"
+    "$ROOT_DIR/scripts/demo/metrics.sh" --interface "$INTERFACE" --duration "$DURATION" --out-dir "$phase_dir" --capture-dscp "$CAPTURE_DSCP" --label "$label" --scenario "$SCENARIO" &
+    local metrics_pid=$!
+
+    log_info "[$label] 启动因果场景"
+    "$ROOT_DIR/scripts/netsim_causal.sh" --interface "$INTERFACE" --scenario "$SCENARIO" --duration "$DURATION" --quiet --csv "$phase_dir/netsim.csv" --label "$label" >"$phase_dir/netsim.log" 2>&1 &
+    local netsim_pid=$!
+    sleep 1
+
+    log_info "[$label] 启动自动流量"
+    "$ROOT_DIR/scripts/demo/traffic.sh" --interface "$INTERFACE" --target "$TARGET" --duration "$DURATION" --profile "$PROFILE" --out-dir "$phase_dir/traffic" >"$phase_dir/traffic.log" 2>&1 &
+    local traffic_pid=$!
+
+    wait "$traffic_pid"
+    wait "$netsim_pid"
+    wait "$metrics_pid"
+
+    if [ -n "$np_pid" ]; then
+        kill "$np_pid" 2>/dev/null || true
+        wait "$np_pid" 2>/dev/null || true
+    fi
+
+    "$ROOT_DIR/scripts/demo/report.sh" --run-dir "$phase_dir" --label "$label" >/dev/null
+    log_info "[$label] 摘要:"
+    cat "$phase_dir/summary.txt"
+}
+
 compare_results() {
-    echo ""
-    echo "=========================================="
-    echo "A/B 测试结果对比"
-    echo "=========================================="
+    python3 - "$SAVE_DIR/baseline/summary.json" "$SAVE_DIR/treatment/summary.json" "$SAVE_DIR" <<'PY'
+import json, os, sys
+baseline_path, treatment_path, out_dir = sys.argv[1:4]
+with open(baseline_path) as f:
+    b = json.load(f)
+with open(treatment_path) as f:
+    t = json.load(f)
 
-    # 读取结果
-    local baseline_stats
-    local treatment_stats
-    baseline_stats=$(cat "$BASELINE_RESULT")
-    treatment_stats=$(cat "$TREATMENT_RESULT")
+def pct_lower_is_better(bv, tv):
+    if bv <= 0:
+        return 0.0
+    return round((bv - tv) * 100.0 / bv, 2)
 
-    # 解析统计数据
-    local b_backlog b_pkts b_drops b_overlimits b_high_pkts b_high_drops b_low_pkts b_low_drops
-    IFS=':' read -r b_backlog b_pkts b_drops b_overlimits b_high_pkts b_high_drops b_low_pkts b_low_drops <<< "$baseline_stats"
+def pct_higher_is_better(bv, tv):
+    if bv <= 0:
+        return 0.0 if tv <= 0 else 100.0
+    return round((tv - bv) * 100.0 / bv, 2)
 
-    local t_backlog t_pkts t_drops t_overlimits t_high_pkts t_high_drops t_low_pkts t_low_drops
-    IFS=':' read -r t_backlog t_pkts t_drops t_overlimits t_high_pkts t_high_drops t_low_pkts t_low_drops <<< "$treatment_stats"
-
-    # 计算改善率
-    local drop_improvement=0
-    if [ "$b_drops" -gt 0 ]; then
-        drop_improvement=$(( (b_drops - t_drops) * 100 / b_drops ))
-    fi
-
-    local overlimit_improvement=0
-    if [ "$b_overlimits" -gt 0 ]; then
-        overlimit_improvement=$(( (b_overlimits - t_overlimits) * 100 / b_overlimits ))
-    fi
-
-    # 显示结果
-    echo "┌─────────────────────────────────────────────────────────────┐"
-    echo "│              NetPredictor A/B 测试结果                       │"
-    echo "├─────────────────────────────────────────────────────────────┤"
-    printf "│ 场景: %-20s    时长: %3d秒                  │\n" "$SCENARIO" "$DURATION"
-    echo "├─────────────────────────────────────────────────────────────┤"
-    printf "│ 丢包数 (对照组):       %8d                          │\n" "$b_drops"
-    printf "│ 丢包数 (实验组):       %8d                          │\n" "$t_drops"
-    printf "│ 改善:                  %3d%%                              │\n" "$drop_improvement"
-    echo "├─────────────────────────────────────────────────────────────┤"
-    printf "│ 超限次数 (对照组):     %8d                          │\n" "$b_overlimits"
-    printf "│ 超限次数 (实验组):     %8d                          │\n" "$t_overlimits"
-    printf "│ 改善:                  %3d%%                              │\n" "$overlimit_improvement"
-    echo "└─────────────────────────────────────────────────────────────┘"
-
-    # 清理临时文件
-    rm -f "$BASELINE_RESULT" "$TREATMENT_RESULT"
+compare = {
+    "drops_improvement_pct": pct_lower_is_better(b["queue_drops_final"], t["queue_drops_final"]),
+    "overlimits_improvement_pct": pct_lower_is_better(b["queue_overlimits_final"], t["queue_overlimits_final"]),
+    "real_loss_improvement_pct": pct_lower_is_better(b["bpf_real_loss_final"], t["bpf_real_loss_final"]),
+    "rtt_improvement_pct": pct_lower_is_better(b["bpf_rtt_avg_ms_final"], t["bpf_rtt_avg_ms_final"]),
+    "throughput_improvement_pct": pct_higher_is_better(b["iperf_receiver_mbps_total"], t["iperf_receiver_mbps_total"]),
+    "baseline": b,
+    "treatment": t,
 }
 
-# =============================================================================
-# 主流程
-# =============================================================================
+with open(os.path.join(out_dir, "compare.json"), "w") as f:
+    json.dump(compare, f, indent=2, sort_keys=True)
+
+lines = [
+    f"scenario: {t['scenario']}",
+    f"drop improvement: {compare['drops_improvement_pct']}% ({b['queue_drops_final']} -> {t['queue_drops_final']})",
+    f"overlimit improvement: {compare['overlimits_improvement_pct']}% ({b['queue_overlimits_final']} -> {t['queue_overlimits_final']})",
+    f"real loss improvement: {compare['real_loss_improvement_pct']}% ({b['bpf_real_loss_final']} -> {t['bpf_real_loss_final']})",
+    f"RTT improvement: {compare['rtt_improvement_pct']}% ({b['bpf_rtt_avg_ms_final']} -> {t['bpf_rtt_avg_ms_final']} ms)",
+    f"throughput improvement: {compare['throughput_improvement_pct']}% ({b['iperf_receiver_mbps_total']} -> {t['iperf_receiver_mbps_total']} Mbps)",
+    f"treatment qos/clone/block: {t['bpf_qos_applied_final']} / {t['bpf_clone_sent_final']} / {t['bpf_clone_blocked_final']}",
+    f"treatment gating fast avg: {t['bpf_gating_fast_ratio_avg']}%",
+    f"treatment dscp packets: {t['dscp_packets']} ({t['dscp_capture']})",
+]
+with open(os.path.join(out_dir, "compare.txt"), "w") as f:
+    f.write("\n".join(lines) + "\n")
+PY
+
+    log_info "A/B 对比完成:"
+    cat "$SAVE_DIR/compare.txt"
+}
+
 main() {
-    echo "NetPredictor A/B 对照测试"
-    echo "接口: $INTERFACE"
-    echo "场景: $SCENARIO"
-    echo "时长: $DURATION 秒/组"
-    echo ""
+    parse_args "$@"
+    ensure_dir "$SAVE_DIR"
+    trap cleanup_all EXIT INT TERM
 
-    # 运行对照组
-    run_baseline
-    sleep 5
+    log_info "保存目录: $SAVE_DIR"
+    log_info "接口: $INTERFACE"
+    log_info "场景: $SCENARIO"
+    log_info "流量 profile: $PROFILE"
+    log_info "时长: $DURATION 秒/组"
+    log_info "启动模式: $STARTUP_MODE"
 
-    # 运行实验组
-    run_treatment
-    sleep 5
+    run_phase baseline
+    sleep 3
 
-    # 对比结果
+    prepare_cold_weights
+    run_phase treatment
+    restore_weights
+    sleep 1
+
     compare_results
 }
 
-main
+main "$@"

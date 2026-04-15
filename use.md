@@ -6,305 +6,343 @@
 sudo ./netpredictor [网卡名] [选项]
 ```
 
+默认网卡为 `eth0`。
+
 ## 命令行参数
 
-### 网卡名称
-- 默认：`eth0`
-- 可指定任意网络接口名称（如 `ens33`、`wlan0` 等）
-
-### 输出模式选项
+### 输出模式
 
 | 选项 | 说明 |
 |------|------|
-| `-s, --silent` | 静默模式（仅显示启动/关闭信息） |
-| `-m, --minimal` | 最小模式（单行状态显示） |
-| 无选项（默认） | 标准模式（优化的仪表盘） |
-| `-d, --detailed` | 详细模式（标准 + 性能指标） |
-| `--debug` | 调试模式（详细 + 混淆矩阵） |
-| `--experiment` | 实验模式（核心指标 + 趋势） |
-| `-h, --help` | 显示帮助信息 |
+| `-s`, `--silent` | 静默模式，仅输出启动/退出信息 |
+| `-m`, `--minimal` | 单行状态模式，适合远程终端 |
+| 无参数 | 标准仪表盘模式 |
+| `-d`, `--detailed` | 详细模式，显示更多性能指标 |
+| `--debug` | 调试模式，附带混淆矩阵和调试信息 |
+| `--experiment` | 实验模式，便于采集趋势和 CSV 数据 |
+| `-h`, `--help` | 显示帮助信息 |
 
-## 使用示例
-
-### 基础运行
+## 基础示例
 
 ```bash
-# 使用默认网卡 eth0，标准模式
+# 标准模式
 sudo ./netpredictor eth0
 
-# 指定其他网卡
-sudo ./netpredictor ens33
-
-# 显示帮助信息
-sudo ./netpredictor --help
-```
-
-### 不同输出模式
-
-```bash
-# 调试模式（显示混淆矩阵和详细信息）
+# 调试模式
 sudo ./netpredictor eth0 --debug
 
-# 静默模式（适合后台运行）
+# 静默模式（适合脚本编排）
 sudo ./netpredictor eth0 --silent
 
-# 实验模式（用于数据采集和论文实验）
+# 实验模式（适合采集日志）
 sudo ./netpredictor eth0 --experiment
 
-# 最小模式（单行状态，节省屏幕空间）
-sudo ./netpredictor eth0 -m
-
-# 详细模式（包含性能指标）
-sudo ./netpredictor eth0 --detailed
+# 单行模式
+sudo ./netpredictor eth0 --minimal
 ```
 
-## 完整测试流程
+## 推荐测试流程
 
-### 1. 编译程序
+### 1. 编译
 
 ```bash
-# 清理并重新编译
 make cleanall && make
-
-# 或仅编译
-make
 ```
 
 ### 2. 启动 NetPredictor
 
 ```bash
-# 前台运行（标准模式）
+# 观察仪表盘
 sudo ./netpredictor eth0
 
-# 后台运行（静默模式）
-sudo ./netpredictor eth0 --silent &
+# 或后台静默运行（推荐给自动化脚本）
+sudo ./netpredictor eth0 --silent > /tmp/netpredictor.log 2>&1 &
 ```
 
-### 3. 网络模拟测试
+### 3. 运行网络测试
+
+#### 3.1 综合场景测试
 
 ```bash
-# 基础拥塞测试（60秒）
-sudo ./scripts/netsim_causal.sh eth0 60 congestion
+# Markov 随机场景
+sudo ./scripts/netsim_causal.sh eth0 5 60 markov
 
-# Markov 链随机场景测试
-sudo ./scripts/netsim_causal.sh eth0 60 markov
+# 长参数写法
+sudo ./scripts/netsim_causal.sh \
+  --interface eth0 \
+  --scenario markov \
+  --intensity 5 \
+  --duration 60
+```
 
-# A/B 对照测试
-sudo ./scripts/netsim_ab_test.sh eth0 progressive 60
+#### 3.2 演示脚本（推荐答辩/录像）
 
-# DSCP 优先级验证测试
+要求远端已启动 `iperf3 -s`。
+
+```bash
+sudo ./scripts/demo/run_demo.sh eth0 \
+  --target 192.168.1.10 \
+  --profile predictive \
+  --warmup 20
+```
+
+可选 `profile`：
+- `predictive`：突出预警窗口
+- `qos`：突出 DSCP 提权与高低优先级差异
+- `defense`：突出 clone / block / fuse 等防线行为
+
+#### 3.3 A/B 对照测试
+
+```bash
+sudo ./scripts/netsim_ab_test.sh eth0 demo_predictive 70 \
+  --target 192.168.1.10 \
+  --warmup 20 \
+  --startup-mode warm
+```
+
+#### 3.4 DSCP 验证
+
+```bash
 sudo ./scripts/verify_dscp.sh eth0 1000
 ```
 
 ### 4. 停止程序
 
 ```bash
-# 前台运行时按 Ctrl+C 优雅退出
-# 后台运行时使用 kill
 sudo pkill netpredictor
 ```
 
-## 程序特性
+## 网络模拟脚本
 
-### 自动权重管理
+### `scripts/netsim_causal.sh`
 
-- **权重文件路径**：`/tmp/netpredictor_weights.bin`
-- **启动行为**：
-  - 如果找到权重文件：加载权重，跳过热身模式
-  - 如果没有权重文件：使用 Xavier 初始化，进入热身模式
-- **自动保存**：程序运行过程中会定期保存权重
+兼容旧调用：
+
+```bash
+sudo ./scripts/netsim_causal.sh [接口] [激烈程度] [时长] [场景]
+```
+
+也支持长参数：
+
+```bash
+sudo ./scripts/netsim_causal.sh \
+  --interface eth0 \
+  --scenario demo_predictive \
+  --duration 70 \
+  --quiet \
+  --csv /tmp/netsim.csv \
+  --label treatment
+```
+
+#### 支持场景
+
+- `markov`：马尔可夫随机综合测试
+- `progressive`：渐进式拥塞
+- `burst`：突发冲击
+- `oscillation`：周期波动
+- `bandwidth_drop`：带宽下降
+- `incast`：微突发
+- `demo_predictive`：演示预警窗口
+- `demo_qos`：演示 QoS 提权
+- `demo_defense`：演示三层防线
+
+#### 常用参数
+
+- `--interface IFACE`：指定接口
+- `--scenario NAME`：指定场景
+- `--duration SEC`：指定时长
+- `--intensity N`：马尔可夫强度
+- `--quiet`：安静模式，适合自动化脚本
+- `--csv PATH`：每秒导出队列统计
+- `--label NAME`：写入 CSV 的标签
+
+### `scripts/demo/run_demo.sh`
+
+单命令演示入口，会自动完成：
+- `iperf3` 目标预检查
+- 启动 `netpredictor --silent`
+- 热身等待
+- 启动因果场景
+- 启动自动流量
+- 采集 queue / BPF / DSCP / iperf3 摘要
+- 在保存目录生成 `summary.txt`、`summary.json`、`metrics.csv`
+
+示例：
+
+```bash
+sudo ./scripts/demo/run_demo.sh eth0 \
+  --target 192.168.1.10 \
+  --profile qos \
+  --warmup 20 \
+  --save-dir ./logs/demo_qos_run1
+```
+
+### `scripts/netsim_ab_test.sh`
+
+A/B 脚本会分别执行：
+- `baseline`：不启动 NetPredictor
+- `treatment`：启动 NetPredictor，再运行同样的场景和流量
+
+输出目录内会生成：
+- `baseline/summary.txt`
+- `treatment/summary.txt`
+- `compare.txt`
+- `compare.json`
+
+可选参数：
+- `--target HOST`：远端 `iperf3` 服务端地址
+- `--profile PROFILE`：流量 profile，默认按场景推断
+- `--warmup SEC`：实验组热身时间
+- `--startup-mode warm|cold`：热启动或冷启动
+- `--save-dir DIR`：结果目录
+- `--capture-dscp auto|on|off`：是否抓取 DSCP 包
+
+## 程序行为说明
+
+### 权重管理
+
+- 权重文件路径：`/var/netpredictor/weights.bin`
+- 如果启动时存在权重文件：直接加载并跳过热身
+- 如果不存在：使用 Xavier 初始化并进入热身期
+- A/B 脚本在 `cold` 模式下会临时移走权重文件，跑完后恢复
 
 ### 热身模式
 
-- **目标**：收集 100 个训练样本
-- **状态**：热身期间系统仅学习，不执行主动干预
-- **完成后**：自动切换到正常工作模式
+- 目标样本数：`1000`
+- 热身期间仍会学习，但系统尚未达到稳定状态
+- 自动化脚本默认通过 `--warmup 20` 预留稳定时间
 
-### 实时监控
+### 实验与日志
 
-不同输出模式提供不同级别的监控信息：
+主程序会在仓库根目录下生成 `./logs/netpredictor_*.csv`，包含：
+- 包计数、流计数
+- `predicted` / `high_risk` / `qos_applied`
+- `real_loss` / `clones_sent` / `clones_blocked`
+- 平均 RTT / 平均吞吐
+- 门控 fast/slow 指标
+- 调试模式下的 TP / FP / TN / FN
 
-**标准模式**
-- 类似 htop 的实时仪表盘
-- 显示丢包率、预测准确率、门控效率
-- 显示三层防线状态
-
-**详细模式**
-- 标准模式的所有信息
-- 额外显示性能指标（推理延迟、内存占用等）
-
-**调试模式**
-- 详细模式的所有信息
-- 混淆矩阵（TP/FP/TN/FN）
-- 神经网络权重统计
-- 门控能量计数器状态
-
-**实验模式**
-- 核心指标的时间序列
-- 适合数据采集和论文实验
-- 输出格式便于后处理
-
-### 优雅退出
-
-- 按 `Ctrl+C` 触发优雅退出
-- 退出时显示统计信息：
-  - 总训练样本数
-  - 运行时长
-  - 最终权重保存状态
+演示/A/B 脚本会额外生成：
+- `metrics.csv`：每秒采样的 queue + BPF 指标
+- `netsim.csv`：场景阶段和队列统计
+- `traffic/*.json`：iperf3 原始结果
+- `summary.txt` / `compare.txt`：摘要报告
 
 ## 系统要求
 
 ### 必需条件
 
-- **操作系统**：Linux（推荐 Debian 12 或 Ubuntu 22.04+）
-- **内核版本**：5.17 或更高（需要 eBPF 支持）
-- **权限**：必须使用 `sudo` 运行
-- **依赖库**：
-  - libbpf
-  - libelf
-  - zlib
+- Linux 5.17+
+- 需要 `sudo`
+- 需要 `tc` / HTB / fq_codel
+- 需要 `iperf3`
 
-### 验证环境
+### 推荐工具
+
+- `bpftool`：导出 BPF 统计
+- `tcpdump`：抓取 DSCP 标记包
+- `python3`：生成摘要报告
+
+### 快速检查
 
 ```bash
-# 检查内核版本
 uname -r
-
-# 检查 eBPF 支持
-ls /sys/fs/bpf/
-
-# 检查 TC 支持
-tc qdisc show
-
-# 检查依赖库
-ldconfig -p | grep -E 'libbpf|libelf'
+ip link show
+which iperf3
+which tc
+which python3
+which bpftool
+which tcpdump
 ```
 
 ## 故障排查
 
 ### 常见问题
 
-**1. "Failed to open BPF object file"**
-- 原因：eBPF 对象文件不存在
-- 解决：运行 `make` 重新编译
+**1. `Permission denied` / `请使用 sudo 运行此脚本`**
+- 原因：权限不足
+- 解决：使用 `sudo`
 
-**2. "Failed to load BPF object"**
-- 原因：内核版本过低或缺少 eBPF 支持
-- 解决：升级内核到 5.17+
+**2. `Cannot find device`**
+- 原因：接口名错误
+- 解决：使用 `ip link show` 查看接口名
 
-**3. "Permission denied"**
-- 原因：未使用 sudo 运行
-- 解决：使用 `sudo ./netpredictor eth0`
+**3. `iperf3 预检查失败`**
+- 原因：远端服务端未启动，或路由不通
+- 解决：确认远端执行了 `iperf3 -s`，并检查目标地址和路由
 
-**4. "Cannot find device"**
-- 原因：网卡名称错误
-- 解决：使用 `ip link show` 查看可用网卡
+**4. 指定接口与目标路由不一致**
+- 原因：目标 IP 实际走了其他网卡
+- 解决：更换目标地址，或改用正确接口重新运行
 
-**5. 程序无输出**
-- 原因：可能使用了 `--silent` 模式
-- 解决：移除 `--silent` 参数或查看日志
+**5. 无 BPF 指标或无 DSCP 抓包**
+- 原因：缺少 `bpftool` 或 `tcpdump`
+- 解决：安装工具；脚本也会在缺失时自动降级
 
-### 调试技巧
+### 调试命令
 
 ```bash
-# 使用调试模式查看详细信息
-sudo ./netpredictor eth0 --debug
+# 查看 tc 队列
+sudo tc qdisc show dev eth0
+sudo tc -s qdisc show dev eth0
 
-# 查看 eBPF 程序是否加载
-sudo bpftool prog list
-
-# 查看 BPF Map 状态
-sudo bpftool map list
-
-# 查看 TC 过滤器
+# 查看过滤器
 sudo tc filter show dev eth0 egress
 
-# 查看系统日志
+# 查看 BPF 程序与 Map
+sudo bpftool prog list
+sudo bpftool map list
+
+# 查看最近内核日志
 sudo dmesg | tail -n 50
 ```
 
-## 性能调优
+## 推荐场景
 
-### 推荐配置
+### 日常综合验证
 
-**生产环境**
 ```bash
-# 标准模式，平衡性能和可观测性
-sudo ./netpredictor eth0
+sudo ./scripts/netsim_causal.sh eth0 5 60 markov
 ```
 
-**高性能场景**
+### 预警能力展示
+
 ```bash
-# 最小模式，减少输出开销
-sudo ./netpredictor eth0 --minimal
+sudo ./scripts/demo/run_demo.sh eth0 \
+  --target 192.168.1.10 \
+  --profile predictive
 ```
 
-**实验研究**
+### QoS 提权展示
+
 ```bash
-# 实验模式，便于数据采集
-sudo ./netpredictor eth0 --experiment > experiment.log
+sudo ./scripts/demo/run_demo.sh eth0 \
+  --target 192.168.1.10 \
+  --profile qos
 ```
 
-### 资源占用
-
-- **CPU**：< 1% （大部分时间处于空闲状态）
-- **内存**：< 10 MB （用户态）
-- **内核内存**：< 1 KB （eBPF 程序和 Map）
-- **网络延迟影响**：< 1 μs （快速路径）
-
-## 高级用法
-
-### 多网卡部署
+### 三层防线展示
 
 ```bash
-# 为每个网卡启动独立实例
-sudo ./netpredictor eth0 --silent &
-sudo ./netpredictor eth1 --silent &
+sudo ./scripts/demo/run_demo.sh eth0 \
+  --target 192.168.1.10 \
+  --profile defense
 ```
 
-### 与监控系统集成
+### 对照实验
 
 ```bash
-# 实验模式输出可直接导入监控系统
-sudo ./netpredictor eth0 --experiment | tee /var/log/netpredictor.log
-```
-
-### 自动化测试脚本
-
-```bash
-#!/bin/bash
-# 自动化测试示例
-
-# 启动 NetPredictor
-sudo ./netpredictor eth0 --experiment > results.log &
-PID=$!
-
-# 等待热身完成
-sleep 30
-
-# 运行测试场景
-sudo ./scripts/netsim_causal.sh eth0 120 congestion
-
-# 停止程序
-sudo kill -INT $PID
-wait $PID
-
-# 分析结果
-python3 tools/analyze_results.py results.log
+sudo ./scripts/netsim_ab_test.sh eth0 demo_predictive 70 \
+  --target 192.168.1.10 \
+  --warmup 20 \
+  --startup-mode warm
 ```
 
 ## 相关文档
 
-- `CLAUDE.md` - 项目概述和架构说明
-- `README.md` - 完整逻辑流程图
-- `DSCP_UPGRADE.md` - DSCP 优先级队列详细说明
-- `src/cpp/main.cpp` - 用户态程序源码
-- `src/bpf/core.bpf.c` - 内核态 eBPF 程序源码
-
-## 技术支持
-
-如遇到问题，请提供以下信息：
-1. 内核版本（`uname -r`）
-2. 运行命令和参数
-3. 完整错误信息
-4. 系统日志（`dmesg`）
+- `CLAUDE.md`：项目概述和架构说明
+- `README.md`：完整逻辑流程图
+- `DSCP_UPGRADE.md`：DSCP 优先级队列说明
+- `netsim_usage.md`：网络模拟器使用说明
+- `src/cpp/main.cpp`：用户态主程序源码
+- `src/bpf/core.bpf.c`：内核态 eBPF 程序源码
