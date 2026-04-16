@@ -11,6 +11,7 @@ OUT_DIR=""
 CAPTURE_DSCP="auto"
 LABEL="run"
 SCENARIO=""
+TCPDUMP_SNAPLEN=128
 
 usage() {
     cat <<HELP
@@ -49,7 +50,7 @@ start_dscp_capture() {
 
     local capture_file="$OUT_DIR/dscp_capture.pcap"
     local timeout_sec=$((DURATION + 5))
-    timeout "$timeout_sec" tcpdump -i "$INTERFACE" -w "$capture_file" \
+    timeout "$timeout_sec" tcpdump -i "$INTERFACE" -s "$TCPDUMP_SNAPLEN" -w "$capture_file" \
         'ip[1] & 0xfc = 0xb8 or ip[1] & 0xfc = 0xe0' >/dev/null 2>&1 &
     echo $!
     return 0

@@ -16,6 +16,7 @@ set -e
 INTERFACE="${1:-lo}"
 PACKET_COUNT="${2:-1000}"
 CAPTURE_FILE="/tmp/dscp_capture_$$.pcap"
+TCPDUMP_SNAPLEN=128
 
 echo "=========================================="
 echo "DSCP 标记验证"
@@ -32,12 +33,12 @@ fi
 
 # 抓取 DSCP 标记的包
 echo "正在抓取 DSCP EF (0xB8) 和 CS7 (0xE0) 标记的数据包..."
-timeout 30 tcpdump -i "$INTERFACE" -c "$PACKET_COUNT" -w "$CAPTURE_FILE" \
+timeout 30 tcpdump -i "$INTERFACE" -s "$TCPDUMP_SNAPLEN" -c "$PACKET_COUNT" -w "$CAPTURE_FILE" \
     'ip[1] & 0xfc = 0xb8 or ip[1] & 0xfc = 0xe0' 2>/dev/null || true
 
 # 统计抓到的包数
 if [ -f "$CAPTURE_FILE" ]; then
-    local captured
+    captured=0
     captured=$(tcpdump -r "$CAPTURE_FILE" 2>/dev/null | wc -l)
 
     echo ""

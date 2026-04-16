@@ -1,0 +1,261 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="900mm" height="1200mm" viewBox="0 0 900 1200" role="img" aria-labelledby="title desc">
+  <title id="title">NetPredictor Exhibition Board</title>
+  <desc id="desc">A refined SVG exhibition board for NetPredictor with a white, premium, judge-oriented layout.</desc>
+
+  <defs>
+    <linearGradient id="accentGradient" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#183B67"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+
+    <linearGradient id="softBlue" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FAFCFF"/>
+      <stop offset="100%" stop-color="#F2F6FC"/>
+    </linearGradient>
+
+    <filter id="softShadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#173A66" flood-opacity="0.08"/>
+    </filter>
+
+    <filter id="lightShadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#173A66" flood-opacity="0.05"/>
+    </filter>
+
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L10,5 L0,10 z" fill="#3B82F6"/>
+    </marker>
+
+    <marker id="arrowGray" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L8,4 L0,8 z" fill="#A8B7CA"/>
+    </marker>
+
+    <style><![CDATA[
+      .bg { fill: #FFFFFF; }
+      .ink { fill: #1F2530; }
+      .muted { fill: #5D677A; }
+      .light { fill: #8794A8; }
+      .blue { fill: #183B67; }
+      .accent { fill: #3B82F6; }
+      .line { stroke: #D8E1EC; stroke-width: 1.4; }
+      .soft-line { stroke: #E8EEF6; stroke-width: 1; }
+      .accent-line { stroke: url(#accentGradient); stroke-width: 3; }
+      .panel { fill: #FFFFFF; stroke: #E3EAF3; stroke-width: 1.4; }
+      .panel-soft { fill: url(#softBlue); stroke: #E6EDF7; stroke-width: 1.4; }
+      .chip { fill: #F4F7FC; stroke: #E1E8F2; stroke-width: 1.1; }
+      .chip-white { fill: #FFFFFF; stroke: #E4EBF5; stroke-width: 1.1; }
+      .title { font-family: 'Noto Serif CJK SC', 'Source Han Serif SC', 'Songti SC', serif; font-size: 70px; font-weight: 700; letter-spacing: -1px; fill: #183B67; }
+      .headline { font-family: 'Inter', 'Segoe UI', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'Droid Sans Fallback', sans-serif; font-size: 18px; font-weight: 600; letter-spacing: 0.2px; }
+      .section { font-family: 'Inter', 'Segoe UI', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'Droid Sans Fallback', sans-serif; font-size: 14px; font-weight: 800; letter-spacing: 1.5px; }
+      .h2 { font-family: 'Inter', 'Segoe UI', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'Droid Sans Fallback', sans-serif; font-size: 16px; font-weight: 700; letter-spacing: 0.2px; }
+      .h3 { font-family: 'Inter', 'Segoe UI', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'Droid Sans Fallback', sans-serif; font-size: 13px; font-weight: 700; letter-spacing: 0.2px; }
+      .body { font-family: 'Inter', 'Segoe UI', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'Droid Sans Fallback', sans-serif; font-size: 13px; font-weight: 400; letter-spacing: 0.1px; }
+      .small { font-family: 'Inter', 'Segoe UI', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'Droid Sans Fallback', sans-serif; font-size: 11px; font-weight: 400; letter-spacing: 0.05px; }
+      .tiny { font-family: 'Inter', 'Segoe UI', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'Droid Sans Fallback', sans-serif; font-size: 10px; font-weight: 400; letter-spacing: 0.05px; }
+      .caption { font-family: 'Inter', 'Helvetica Neue', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'Droid Sans Fallback', sans-serif; font-size: 10px; font-weight: 800; letter-spacing: 1.8px; }
+      .num { font-family: 'Inter', 'Avenir Next', 'Segoe UI', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'Droid Sans Fallback', sans-serif; font-size: 36px; font-weight: 700; letter-spacing: -0.8px; }
+      .num-sm { font-family: 'Inter', 'Avenir Next', 'Segoe UI', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'Droid Sans Fallback', sans-serif; font-size: 17px; font-weight: 700; letter-spacing: -0.2px; }
+      .center { text-anchor: middle; }
+      .right { text-anchor: end; }
+    ]]></style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="900" height="1200"/>
+  <circle cx="816" cy="110" r="170" fill="#F5F8FE"/>
+  <circle cx="794" cy="110" r="114" fill="#FAFCFF"/>
+  <circle cx="90" cy="1080" r="126" fill="#F7FAFE"/>
+  <path d="M704 -16 C778 120, 762 208, 858 332" fill="none" stroke="#EAF1FB" stroke-width="2"/>
+  <path d="M0 920 C124 850, 214 854, 328 786" fill="none" stroke="#EDF4FC" stroke-width="2"/>
+
+  <g transform="translate(64,56)">
+    <text class="caption accent">EXHIBIT BOARD / FOR JUDGES</text>
+    <text class="title blue" x="0" y="74">NetPredictor</text>
+    <text class="headline ink" x="0" y="112">基于 eBPF 的内核态网络拥塞预测系统</text>
+    <text class="body muted" x="0" y="146">将轻量神经网络前移到 Linux 数据面，在拥塞形成前预测风险，</text>
+    <text class="body muted" x="0" y="170">并联动 QoS、克隆与降级保护，形成可验证、可部署的主动补偿闭环。</text>
+    <line class="accent-line" x1="0" y1="194" x2="772" y2="194"/>
+
+    <g transform="translate(484,0)">
+      <rect class="panel-soft" x="0" y="0" width="294" height="152" rx="26" filter="url(#softShadow)"/>
+      <text class="caption accent" x="24" y="28">JUDGE LENS</text>
+      <text class="h2 blue" x="24" y="54">评委最需要快速确认的三点</text>
+      <circle cx="28" cy="80" r="4" fill="#3B82F6"/>
+      <text class="small ink" x="42" y="84">价值：把拥塞治理从“检测”前移到“预测”</text>
+      <circle cx="28" cy="106" r="4" fill="#183B67"/>
+      <text class="small ink" x="42" y="110">落地：73 参数 / 146B / &lt;1μs / 90%+ 快速路径</text>
+      <circle cx="28" cy="132" r="4" fill="#8AB2FF"/>
+      <text class="small ink" x="42" y="136">证据：A/B、CSV 摘要、DSCP 抓包三层验证</text>
+    </g>
+  </g>
+
+  <g transform="translate(64,250)">
+    <rect class="panel" x="0" y="0" width="184" height="92" rx="24" filter="url(#softShadow)"/>
+    <text class="num blue" x="22" y="54">73</text>
+    <text class="small muted" x="106" y="48">模型参数</text>
+    <text class="small light" x="22" y="74">7→8→1 轻量网络</text>
+
+    <rect class="panel" x="198" y="0" width="184" height="92" rx="24" filter="url(#softShadow)"/>
+    <text class="num blue" x="220" y="54">146B</text>
+    <text class="small muted" x="312" y="48">内核模型占用</text>
+    <text class="small light" x="220" y="74">int16 量化参数</text>
+
+    <rect class="panel" x="396" y="0" width="184" height="92" rx="24" filter="url(#softShadow)"/>
+    <text class="num blue" x="418" y="54">&lt;1μs</text>
+    <text class="small muted" x="516" y="48">推理延迟</text>
+    <text class="small light" x="418" y="74">内核态微秒级响应</text>
+
+    <rect class="panel" x="594" y="0" width="184" height="92" rx="24" filter="url(#softShadow)"/>
+    <text class="num blue" x="616" y="54">&gt;90%</text>
+    <text class="small muted" x="712" y="48">快速路径比例</text>
+    <text class="small light" x="616" y="74">门控跳过完整推理</text>
+  </g>
+
+  <g transform="translate(64,378)">
+    <text class="section blue">01 / 问题与定位</text>
+
+    <g transform="translate(0,22)">
+      <rect class="panel-soft" x="0" y="0" width="382" height="190" rx="26" filter="url(#softShadow)"/>
+      <text class="h2 blue" x="24" y="34">为什么必须做“预测拥塞”</text>
+      <text class="body ink" x="24" y="64">传统方法依赖丢包、排队、抖动等事后信号，</text>
+      <text class="body ink" x="24" y="88">系统往往在体验已经下降后才开始补救。</text>
+      <text class="body ink" x="24" y="112">NetPredictor 把判断点提前到风险抬升阶段，</text>
+      <text class="body ink" x="24" y="136">更适合实时通信、边缘计算与高并发链路。</text>
+
+      <rect class="chip-white" x="24" y="150" width="146" height="28" rx="14"/>
+      <text class="small blue center" x="97" y="169">事后反应 → 事前预判</text>
+      <rect class="chip-white" x="180" y="150" width="164" height="28" rx="14"/>
+      <text class="small blue center" x="262" y="169">用户态控制 → 内核态推理</text>
+    </g>
+
+    <g transform="translate(396,22)">
+      <rect class="panel" x="0" y="0" width="382" height="190" rx="26" filter="url(#softShadow)"/>
+      <text class="h2 blue" x="24" y="34">不是概念展示，而是可验证方案</text>
+      <text class="body ink" x="24" y="64">项目内置可复现实验链路，支持拥塞场景切换、</text>
+      <text class="body ink" x="24" y="88">A/B 对照、CSV 导出、摘要报告与 DSCP 抓包。</text>
+
+      <rect class="chip" x="24" y="110" width="92" height="28" rx="14"/>
+      <text class="small blue center" x="70" y="129">9 类场景</text>
+      <rect class="chip" x="124" y="110" width="104" height="28" rx="14"/>
+      <text class="small blue center" x="176" y="129">A/B 对照</text>
+      <rect class="chip" x="236" y="110" width="112" height="28" rx="14"/>
+      <text class="small blue center" x="292" y="129">CSV 导出</text>
+
+      <text class="small muted" x="24" y="160">metrics.csv / netsim.csv / summary.json</text>
+      <text class="small muted" x="24" y="178">compare.json / compare.txt / traffic/*.json</text>
+    </g>
+  </g>
+
+  <g transform="translate(64,620)">
+    <text class="section blue">02 / 系统闭环与验证接口</text>
+    <text class="body muted" x="0" y="26">控制面与数据面分离，但模型更新链路保持实时闭环；评估时同步观察 queue、BPF、业务与抓包四类证据。</text>
+
+    <rect class="panel" x="0" y="50" width="778" height="286" rx="30" filter="url(#softShadow)"/>
+
+    <rect class="panel-soft" x="24" y="74" width="214" height="132" rx="22"/>
+    <text class="h2 blue" x="44" y="104">用户态（C++）</text>
+    <text class="body ink" x="44" y="132">• 接收样本并在线更新 TinyNN</text>
+    <text class="body ink" x="44" y="156">• 将量化权重同步回 BPF Map</text>
+    <text class="body ink" x="44" y="180">• Dashboard / ProbeManager</text>
+    <text class="body ink" x="56" y="200">持续观测与探测</text>
+
+    <rect class="panel-soft" x="540" y="74" width="214" height="132" rx="22"/>
+    <text class="h2 blue" x="560" y="104">内核态（eBPF）</text>
+    <text class="body ink" x="560" y="132">• 三线 EMA 生成 7 维动力学输入</text>
+    <text class="body ink" x="560" y="156">• 机械门控决定是否进入 AI</text>
+    <text class="body ink" x="560" y="180">• 执行 QoS / 克隆 / 降级保护</text>
+
+    <line x1="238" y1="124" x2="540" y2="124" stroke="#3B82F6" stroke-width="3" marker-end="url(#arrowBlue)"/>
+    <line x1="540" y1="170" x2="238" y2="170" stroke="#3B82F6" stroke-width="3" marker-end="url(#arrowBlue)"/>
+    <text class="small accent center" x="389" y="112">BPF Map：同步量化权重</text>
+    <text class="small accent center" x="389" y="164">RingBuffer：回传训练样本</text>
+
+    <g transform="translate(103,222)">
+      <rect class="chip" x="0" y="0" width="112" height="28" rx="14"/>
+      <text class="small ink center" x="56" y="19">特征提取</text>
+      <line x1="112" y1="14" x2="144" y2="14" stroke="#B9C7D9" stroke-width="2" marker-end="url(#arrowGray)"/>
+      <rect class="chip" x="144" y="0" width="112" height="28" rx="14"/>
+      <text class="small ink center" x="200" y="19">门控判定</text>
+      <line x1="256" y1="14" x2="288" y2="14" stroke="#B9C7D9" stroke-width="2" marker-end="url(#arrowGray)"/>
+      <rect class="chip" x="288" y="0" width="112" height="28" rx="14"/>
+      <text class="small ink center" x="344" y="19">风险推理</text>
+      <line x1="400" y1="14" x2="432" y2="14" stroke="#B9C7D9" stroke-width="2" marker-end="url(#arrowGray)"/>
+      <rect class="chip" x="432" y="0" width="112" height="28" rx="14"/>
+      <text class="small ink center" x="488" y="19">动作执行</text>
+    </g>
+
+    <g transform="translate(18,248)">
+      <rect class="chip" x="0" y="0" width="176" height="78" rx="18"/>
+      <text class="caption accent" x="18" y="24">QUEUE EVIDENCE</text>
+      <text class="h3 blue" x="18" y="42">队列层</text>
+      <text class="small muted" x="18" y="58">drops / overlimits</text>
+      <text class="small muted" x="18" y="72">backlog peak</text>
+
+      <rect class="chip" x="188" y="0" width="176" height="78" rx="18"/>
+      <text class="caption accent" x="206" y="24">BPF EVIDENCE</text>
+      <text class="h3 blue" x="206" y="42">内核层</text>
+      <text class="small muted" x="206" y="58">predicted / real_loss</text>
+      <text class="small muted" x="206" y="72">gating ratio</text>
+
+      <rect class="chip" x="376" y="0" width="176" height="78" rx="18"/>
+      <text class="caption accent" x="394" y="24">BUSINESS EVIDENCE</text>
+      <text class="h3 blue" x="394" y="42">业务层</text>
+      <text class="small muted" x="394" y="58">RTT / throughput</text>
+      <text class="small muted" x="394" y="72">compare.json</text>
+
+      <rect class="chip" x="564" y="0" width="178" height="78" rx="18"/>
+      <text class="caption accent" x="582" y="24">PACKET EVIDENCE</text>
+      <text class="h3 blue" x="582" y="42">抓包层</text>
+      <text class="small muted" x="582" y="58">DSCP EF / CS7</text>
+      <text class="small muted" x="582" y="72">packet verification</text>
+    </g>
+  </g>
+
+  <g transform="translate(64,960)">
+    <text class="section blue">03 / 关键创新与工程价值</text>
+
+    <g transform="translate(0,22)">
+      <rect class="panel-soft" x="0" y="0" width="186" height="92" rx="22" filter="url(#lightShadow)"/>
+      <text class="caption accent" x="18" y="22">INNOVATION 01</text>
+      <text class="h3 blue" x="18" y="44">内核态边缘智能</text>
+      <text class="small muted" x="18" y="66">7→8→1 网络直接运行于 eBPF，</text>
+      <text class="small muted" x="18" y="82">定点数量化压缩到 146B。</text>
+
+      <rect class="panel-soft" x="198" y="0" width="186" height="92" rx="22" filter="url(#lightShadow)"/>
+      <text class="caption accent" x="216" y="22">INNOVATION 02</text>
+      <text class="h3 blue" x="216" y="44">三线 EMA 建模</text>
+      <text class="small muted" x="216" y="66">快 / 中 / 慢线构成状态空间，</text>
+      <text class="small muted" x="216" y="82">统一映射为 7 维动力学输入。</text>
+
+      <rect class="panel-soft" x="396" y="0" width="186" height="92" rx="22" filter="url(#lightShadow)"/>
+      <text class="caption accent" x="414" y="22">INNOVATION 03</text>
+      <text class="h3 blue" x="414" y="44">机械门控 + AI 慢速路径</text>
+      <text class="small muted" x="414" y="66">稳定包直接放行，仅在异常趋势</text>
+      <text class="small muted" x="414" y="82">抬升时触发完整推理链路。</text>
+
+      <rect class="panel-soft" x="594" y="0" width="184" height="92" rx="22" filter="url(#lightShadow)"/>
+      <text class="caption accent" x="612" y="22">INNOVATION 04</text>
+      <text class="h3 blue" x="612" y="44">在线学习 + 三层防线</text>
+      <text class="small muted" x="612" y="66">配额 / 冷却 / 熔断三层防线</text>
+      <text class="small muted" x="612" y="82">共同保证补偿行为可控。</text>
+    </g>
+  </g>
+
+  <g transform="translate(64,1078)">
+    <rect class="panel" x="0" y="0" width="778" height="104" rx="24" filter="url(#softShadow)"/>
+    <text class="h2 blue" x="24" y="28">结论</text>
+    <text class="body muted" x="24" y="50">内核态 AI 不必庞大复杂，也可以轻量、实时、可验证地进入网络数据面。</text>
+    <text class="body muted" x="24" y="70">NetPredictor 的价值，在于把“可预测”与“可部署”同时成立。</text>
+
+    <g transform="translate(536,14)">
+      <rect class="chip-white" x="0" y="0" width="96" height="30" rx="15"/>
+      <text class="num-sm blue center" x="48" y="20">4096+</text>
+      <rect class="chip-white" x="108" y="0" width="72" height="30" rx="15"/>
+      <text class="num-sm blue center" x="144" y="20">7D</text>
+      <rect class="chip-white" x="0" y="40" width="112" height="30" rx="15"/>
+      <text class="num-sm blue center" x="56" y="60">3 Layers</text>
+      <rect class="chip-white" x="124" y="40" width="96" height="30" rx="15"/>
+      <text class="num-sm blue center" x="172" y="60">Online</text>
+    </g>
+
+    <text class="tiny light" x="24" y="90">终稿打印版仍建议补入团队信息、校徽、二维码与真实实验图表。</text>
+  </g>
+</svg>
