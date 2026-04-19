@@ -96,12 +96,6 @@ cleanup_all() {
     exit "$code"
 }
 
-ensure_no_running_netpredictor() {
-    local pids
-    pids=$(pgrep -x netpredictor 2>/dev/null || true)
-    [ -z "$pids" ] || fail "检测到已有 netpredictor 进程在运行，请先停止后再执行 A/B"
-}
-
 prepare_cold_weights() {
     if [ "$STARTUP_MODE" != "cold" ]; then
         return
@@ -143,7 +137,7 @@ run_phase() {
     "$ROOT_DIR/scripts/demo/traffic.sh" --interface "$INTERFACE" --target "$TARGET" --duration 3 --profile "$PROFILE" --out-dir "$phase_dir/traffic" --precheck-only
 
     local np_pid=""
-    ensure_no_running_netpredictor
+    ensure_no_running_netpredictor "A/B"
     if [ "$label" = "treatment" ]; then
         log_info "[$label] 启动 NetPredictor"
         (
@@ -251,6 +245,9 @@ main() {
     log_info "流量 profile: $PROFILE"
     log_info "时长: $DURATION 秒/组"
     log_info "启动模式: $STARTUP_MODE"
+
+    stop_all_netpredictor_processes "A/B"
+    ensure_no_running_netpredictor "A/B"
 
     run_phase baseline
     sleep 3

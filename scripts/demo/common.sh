@@ -32,6 +32,88 @@ ensure_dir() {
     mkdir -p "$1"
 }
 
+list_netpredictor_processes() {
+    {
+        ps -C netpredictor -o pid=,ppid=,stat=,args= 2>/dev/null || true
+    } | awk '
+        NF >= 3 {
+            print
+        }
+    '
+}
+
+list_live_netpredictor_processes() {
+    list_netpredictor_processes | awk '
+        $3 !~ /^Z/ {
+            print
+        }
+    '
+}
+
+list_zombie_netpredictor_processes() {
+    list_netpredictor_processes | awk '
+        $3 ~ /^Z/ {
+            print
+        }
+    '
+}
+
+stop_all_netpredictor_processes() {
+    local context="$1"
+    local live_matches
+    local live_pids
+    local remaining
+    local zombie_matches
+    local deadline
+
+    live_matches=$(list_live_netpredictor_processes)
+    if [ -n "$live_matches" ]; then
+        log_warn "测试开始前停止已有 netpredictor 进程 (${context})"
+        printf '%s\n' "$live_matches" >&2
+
+        live_pids=$(printf '%s\n' "$live_matches" | awk '{print $1}' | xargs)
+        if [ -n "$live_pids" ]; then
+            # shellcheck disable=SC2086
+            kill $live_pids 2>/dev/null || true
+
+            deadline=$((SECONDS + 3))
+            while [ "$SECONDS" -lt "$deadline" ]; do
+                remaining=$(list_live_netpredictor_processes)
+                [ -z "$remaining" ] && break
+                sleep 1
+            done
+
+            remaining=$(list_live_netpredictor_processes)
+            if [ -n "$remaining" ]; then
+                log_warn "netpredictor 未在超时内退出，发送 SIGKILL"
+                live_pids=$(printf '%s\n' "$remaining" | awk '{print $1}' | xargs)
+                if [ -n "$live_pids" ]; then
+                    # shellcheck disable=SC2086
+                    kill -9 $live_pids 2>/dev/null || true
+                fi
+            fi
+        fi
+    fi
+
+    zombie_matches=$(list_zombie_netpredictor_processes)
+    if [ -n "$zombie_matches" ]; then
+        log_warn "检测到 netpredictor 僵尸进程，无法直接 kill，可忽略其运行态影响"
+        printf '%s\n' "$zombie_matches" >&2
+    fi
+}
+
+ensure_no_running_netpredictor() {
+    local context="$1"
+    local matches
+
+    matches=$(list_live_netpredictor_processes)
+    if [ -n "$matches" ]; then
+        log_error "检测到已有 netpredictor 进程在运行，请先停止后再执行 ${context}"
+        printf '%s\n' "$matches" >&2
+        exit 1
+    fi
+}
+
 timestamp_compact() {
     date +%Y%m%d_%H%M%S
 }

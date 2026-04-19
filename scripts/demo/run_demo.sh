@@ -98,12 +98,6 @@ cleanup() {
     exit "$code"
 }
 
-ensure_no_running_netpredictor() {
-    local pids
-    pids=$(pgrep -x netpredictor 2>/dev/null || true)
-    [ -z "$pids" ] || fail "检测到已有 netpredictor 进程在运行，请先停止后再执行 run_demo"
-}
-
 prepare_cold_weights() {
     if [ "$STARTUP_MODE" != "cold" ]; then
         return
@@ -164,7 +158,8 @@ main() {
     log_info "预检查远端 iperf3 和路由"
     "$SCRIPT_DIR/traffic.sh" --interface "$INTERFACE" --target "$TARGET" --duration 3 --profile "$PROFILE" --out-dir "$SAVE_DIR/traffic" --precheck-only
 
-    ensure_no_running_netpredictor
+    stop_all_netpredictor_processes "run_demo"
+    ensure_no_running_netpredictor "run_demo"
     prepare_cold_weights
     log_info "启动 NetPredictor"
     (
