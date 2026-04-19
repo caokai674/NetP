@@ -29,9 +29,9 @@
  *
  * 用于 stats_map 的键值，内核态和用户态共享
  * -------------------------------------------------------------------------- */
-#define STAT_PACKETS           0   /* 处理的总包数 */
-#define STAT_TCP_FLOWS         1   /* TCP 流计数 */
-#define STAT_UDP_FLOWS         2   /* UDP 流计数 */
+#define STAT_PACKETS           0   /* Full-path packets processed */
+#define STAT_TCP_FLOWS         1   /* TCP packet hits in full path */
+#define STAT_UDP_FLOWS         2   /* UDP packet hits in full path */
 #define STAT_PREDICTED         3   /* 执行 AI 推理的次数 */
 #define STAT_HIGH_RISK         4   /* 高风险判定次数 */
 #define STAT_QOS_APPLIED       5   /* QoS 提权次数 */

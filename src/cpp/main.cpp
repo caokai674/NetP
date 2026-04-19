@@ -428,11 +428,35 @@ public:
 
         struct probe_ctx p_ctx;
         memset(&p_ctx, 0, sizeof(p_ctx));
+        int tcp_rtt_us = last_tcp_rtt_us.load();
+        int icmp_rtt_us = last_icmp_rtt_us.load();
+        int probe_rtt_us = 0;
+        int baseline_rtt_us = 0;
+
+        if (tcp_rtt_us > 0 && icmp_rtt_us > 0) {
+            probe_rtt_us = (tcp_rtt_us * 40 + icmp_rtt_us * 60) / 100;
+        } else if (icmp_rtt_us > 0) {
+            probe_rtt_us = icmp_rtt_us;
+        } else if (tcp_rtt_us > 0) {
+            probe_rtt_us = tcp_rtt_us;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(targets_mutex);
+            if (!targets.empty() && current_it_valid) {
+                p_ctx.probe_tier = (current_it_valid && !current_it->is_fallback) ? 1 : 2;
+                baseline_rtt_us = current_it->baseline_rtt_us;
+            }
+        }
+
         p_ctx.congestion_level = global_congestion_index.load();
-        p_ctx.probe_tier = (current_it_valid && !current_it->is_fallback) ? 1 : 2;
-        p_ctx.tcp_rtt_us = last_tcp_rtt_us.load();
-        p_ctx.icmp_rtt_us = last_icmp_rtt_us.load();
+        p_ctx.probe_rtt_us = probe_rtt_us > 0 ? (unsigned int)probe_rtt_us : 0;
+        p_ctx.baseline_rtt_us = baseline_rtt_us > 0 ? (unsigned int)baseline_rtt_us : 0;
+        p_ctx.tcp_rtt_us = tcp_rtt_us > 0 ? (unsigned int)tcp_rtt_us : 0;
+        p_ctx.icmp_rtt_us = icmp_rtt_us > 0 ? (unsigned int)icmp_rtt_us : 0;
         p_ctx.confidence_pct = (unsigned char)confidence_score.load();
+        p_ctx.last_update = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
 
         int key = 0;
         bpf_map_update_elem(probe_map_fd, &key, &p_ctx, BPF_ANY);

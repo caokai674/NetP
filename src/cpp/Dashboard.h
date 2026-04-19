@@ -571,7 +571,7 @@ private:
         int mins = (uptime % 3600) / 60;
         int secs = uptime % 60;
 
-        printf("\r[NetPredictor] %02d:%02d:%02d | Pkts: %s | Flows: %lu | Train: %lu | Risk: %lu%%",
+        printf("\r[NetPredictor] %02d:%02d:%02d | FullPath: %s | ProtoHit: %lu | Train: %lu | Risk: %lu%%",
                hours, mins, secs,
                format_number(packets).c_str(),
                tcp_flows + udp_flows,
@@ -596,9 +596,9 @@ private:
 
         /*
          * 统计项索引与 core.bpf.c 中的 STAT_* 宏定义对应：
-         *   0  - STAT_PACKETS      总包数
-         *   1  - STAT_TCP_FLOWS    TCP 流计数
-         *   2  - STAT_UDP_FLOWS    UDP 流计数
+         *   0  - STAT_PACKETS      完整路径处理包数
+         *   1  - STAT_TCP_FLOWS    完整路径中的 TCP 包计数
+         *   2  - STAT_UDP_FLOWS    完整路径中的 UDP 包计数
          *   3  - STAT_PREDICTED    AI 推理次数
          *   4  - STAT_HIGH_RISK    高风险判定次数
          *   5  - STAT_QOS_APPLIED  QoS 提权次数
@@ -698,12 +698,12 @@ private:
 
         /* 流量统计区域 */
         oss.str(""); oss.clear();
-        oss << " Traffic   Packets: " << std::setw(10) << format_number(packets)
+        oss << " Traffic   Full-Path: " << std::setw(8) << format_number(packets)
             << "  (" << std::setw(6) << std::fixed << std::setprecision(0) << pps << " pps)";
         lines.push_back(make_padded_line(oss.str()));
 
         oss.str(""); oss.clear();
-        oss << "           Flows:   TCP " << std::setw(5) << tcp_flows
+        oss << "           Proto Hit TCP " << std::setw(5) << tcp_flows
             << "  UDP " << std::setw(5) << udp_flows;
         lines.push_back(make_padded_line(oss.str()));
 
@@ -1028,12 +1028,12 @@ private:
         lines.push_back("├─────────────────────────────────────────────────────┤");
 
         oss.str(""); oss.clear();
-        oss << " Traffic   Packets: " << std::setw(10) << format_number(packets)
+        oss << " Traffic   Full-Path: " << std::setw(8) << format_number(packets)
             << "  (" << std::setw(6) << std::fixed << std::setprecision(0) << pps << " pps)";
         lines.push_back(make_padded_line(oss.str()));
 
         oss.str(""); oss.clear();
-        oss << "           Flows:   TCP " << std::setw(5) << tcp_flows
+        oss << "           Proto Hit TCP " << std::setw(5) << tcp_flows
             << "  UDP " << std::setw(5) << udp_flows;
         lines.push_back(make_padded_line(oss.str()));
 
@@ -1279,12 +1279,12 @@ private:
         lines.push_back("├─────────────────────────────────────────────────────┤");
 
         oss.str(""); oss.clear();
-        oss << " Traffic   Packets: " << std::setw(10) << format_number(packets)
+        oss << " Traffic   Full-Path: " << std::setw(8) << format_number(packets)
             << "  (" << std::setw(6) << std::fixed << std::setprecision(0) << pps << " pps)";
         lines.push_back(make_padded_line(oss.str()));
 
         oss.str(""); oss.clear();
-        oss << "           Flows:   TCP " << std::setw(5) << tcp_flows
+        oss << "           Proto Hit TCP " << std::setw(5) << tcp_flows
             << "  UDP " << std::setw(5) << udp_flows;
         lines.push_back(make_padded_line(oss.str()));
 
@@ -1824,10 +1824,37 @@ private:
         fp = popen("tc -s qdisc show dev ifb0 2>/dev/null", "r");
         if (fp) {
             char line[256];
+            int current_qdisc = 0;
             while (fgets(line, sizeof(line), fp)) {
-                if (strstr(line, "backlog")) {
-                    sscanf(line, " backlog %lub %lup", &tc_stats_.backlog_bytes, &tc_stats_.backlog_packets);
-                    break;
+                if (strncmp(line, "qdisc ", 6) == 0) {
+                    if (strstr(line, " 10:")) {
+                        current_qdisc = 10;
+                    } else if (strstr(line, " 20:")) {
+                        current_qdisc = 20;
+                    } else {
+                        current_qdisc = 0;
+                    }
+                    continue;
+                }
+
+                if (current_qdisc != 0 && strstr(line, " backlog ")) {
+                    uint64_t backlog_bytes = 0;
+                    uint64_t backlog_packets = 0;
+                    if (sscanf(line, " backlog %lub %lup", &backlog_bytes, &backlog_packets) == 2) {
+                        tc_stats_.backlog_bytes += backlog_bytes;
+                        tc_stats_.backlog_packets += backlog_packets;
+                    }
+                }
+
+                if (current_qdisc != 0 && strstr(line, "dropped")) {
+                    uint64_t qdisc_drops = 0;
+                    if (sscanf(line, " Sent %*u bytes %*u pkt (dropped %lu,", &qdisc_drops) == 1) {
+                        if (current_qdisc == 10 && qdisc_drops > tc_stats_.high_drops) {
+                            tc_stats_.high_drops = qdisc_drops;
+                        } else if (current_qdisc == 20 && qdisc_drops > tc_stats_.low_drops) {
+                            tc_stats_.low_drops = qdisc_drops;
+                        }
+                    }
                 }
             }
             pclose(fp);

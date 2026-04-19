@@ -362,9 +362,12 @@ setup_and_announce() {
 run_markov_causal_scenario() {
     local scenario_duration="$1"
     local intensity="$2"
+    local bottleneck_kbit
 
     source "$SCRIPT_DIR/netsim/causal_markov_engine.sh"
     setup_and_announce "$QUEUE_WIFI_CONGESTED" "马尔可夫因果模拟"
+    parse_queue_config "$QUEUE_WIFI_CONGESTED"
+    bottleneck_kbit="$Q_RATE"
 
     init_causal_markov_engine "$intensity"
 
@@ -390,19 +393,19 @@ run_markov_causal_scenario() {
         load_info=$(get_causal_load_info)
         IFS=':' read -r current_load bw_factor <<< "$load_info"
 
-        effective_bw=$DEFAULT_BOTTLENECK_KBIT
+        effective_bw=$bottleneck_kbit
         if [ "$bw_factor" -ne 100 ]; then
-            effective_bw=$((DEFAULT_BOTTLENECK_KBIT * bw_factor / 100))
+            effective_bw=$((bottleneck_kbit * bw_factor / 100))
         fi
         adjust_bandwidth "$INTERFACE" "$effective_bw"
 
         if [ "$QUIET" -eq 1 ]; then
             if [ "$elapsed" -ne "$last_reported" ]; then
-                render_markov_status "$state_desc" "$state_progress" "$current_load" "$DEFAULT_BOTTLENECK_KBIT" "$bw_factor" "$elapsed" "$remaining" "$CAUSAL_MARKOV_INTENSITY" "$CAUSAL_MARKOV_TRANSITION_COUNT"
+                render_markov_status "$state_desc" "$state_progress" "$current_load" "$bottleneck_kbit" "$bw_factor" "$elapsed" "$remaining" "$CAUSAL_MARKOV_INTENSITY" "$CAUSAL_MARKOV_TRANSITION_COUNT"
                 last_reported="$elapsed"
             fi
         else
-            render_markov_status "$state_desc" "$state_progress" "$current_load" "$DEFAULT_BOTTLENECK_KBIT" "$bw_factor" "$elapsed" "$remaining" "$CAUSAL_MARKOV_INTENSITY" "$CAUSAL_MARKOV_TRANSITION_COUNT"
+            render_markov_status "$state_desc" "$state_progress" "$current_load" "$bottleneck_kbit" "$bw_factor" "$elapsed" "$remaining" "$CAUSAL_MARKOV_INTENSITY" "$CAUSAL_MARKOV_TRANSITION_COUNT"
         fi
 
         sleep 0.3
