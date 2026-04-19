@@ -19,6 +19,11 @@ BPF_OBJ := src/bpf/core.bpf.o
 USER_BIN := netpredictor
 UPLOAD_BIN := upload
 VMLINUX := src/bpf/vmlinux.h
+USER_HEADERS := src/common.h \
+                src/cpp/TinyNN.h \
+                src/cpp/Dashboard.h \
+                src/cpp/AdaptiveGating.h \
+                src/cpp/ConfusionMatrixController.h
 
 .PHONY: all clean vmlinux help run
 
@@ -31,7 +36,7 @@ $(BPF_OBJ): src/bpf/core.bpf.c src/common.h $(VMLINUX)
 	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
 	@llvm-objdump -h $@ | head -20
 
-$(USER_BIN): src/cpp/main.cpp src/cpp/TinyNN.h src/common.h
+$(USER_BIN): src/cpp/main.cpp $(USER_HEADERS)
 	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS)
 
 $(UPLOAD_BIN): upload.cpp

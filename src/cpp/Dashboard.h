@@ -1448,7 +1448,7 @@ private:
         double recall = (tp + fn) > 0 ? tp * 100.0 / (tp + fn) : 0;
         double f1 = (precision + recall) > 0 ? 2 * precision * recall / (precision + recall) : 0;
 
-        lines.push_back(" Confusion Matrix");
+        lines.push_back(make_padded_line(" Debug     Confusion Matrix"));
 
         oss.str(""); oss.clear();
         oss << "           TP: " << std::setw(4) << tp << "  FP: " << std::setw(4) << fp;
@@ -1459,10 +1459,13 @@ private:
         lines.push_back(make_padded_line(oss.str()));
 
         oss.str(""); oss.clear();
-        oss << " Metrics   Acc: " << std::setw(4) << std::fixed << std::setprecision(1) << accuracy << "%"
-            << "  P: " << std::setw(4) << precision << "%"
-            << "  R: " << std::setw(4) << recall << "%"
-            << "  F1: " << std::setw(4) << f1 << "%";
+        oss << " Metrics   Acc: " << std::setw(5) << std::fixed << std::setprecision(1) << accuracy << "%"
+            << "  Prec: " << std::setw(5) << precision << "%";
+        lines.push_back(make_padded_line(oss.str()));
+
+        oss.str(""); oss.clear();
+        oss << "           Recall: " << std::setw(5) << recall << "%"
+            << "  F1: " << std::setw(5) << f1 << "%";
         lines.push_back(make_padded_line(oss.str()));
 
         lines.push_back("└─────────────────────────────────────────────────────┘");
@@ -1675,10 +1678,24 @@ private:
      * 自动计算需要填充的空格数，确保每行右边框对齐
      */
     std::string make_padded_line(const std::string& content) {
-        int content_len = content.length();
+        /*
+         * 仪表盘动态内容当前都是 ASCII 指标文本。
+         * 这里在拼接边框前主动截断超宽内容，避免终端自动换行后破坏
+         * 后续基于行数的光标回退逻辑。
+         */
+        std::string fitted = content;
+        if (fitted.length() > PANEL_INNER_WIDTH) {
+            if (PANEL_INNER_WIDTH > 3) {
+                fitted = fitted.substr(0, PANEL_INNER_WIDTH - 3) + "...";
+            } else {
+                fitted = fitted.substr(0, PANEL_INNER_WIDTH);
+            }
+        }
+
+        int content_len = fitted.length();
         int padding = PANEL_INNER_WIDTH - content_len;
         if (padding < 0) padding = 0;
-        return "│" + content + std::string(padding, ' ') + "│";
+        return "│" + fitted + std::string(padding, ' ') + "│";
     }
 
     /*
