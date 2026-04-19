@@ -61,10 +61,7 @@ run_client() {
     local log_path="$OUT_DIR/${name}.log"
 
     log_info "启动流量任务: $name" >&2
-    (
-        cd "$OUT_DIR"
-        iperf3 "$@" -J >"$json_path" 2>"$log_path"
-    ) &
+    iperf3 "$@" -J >"$json_path" 2>"$log_path" &
     LAST_CLIENT_PID=$!
 }
 
