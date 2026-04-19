@@ -16,12 +16,26 @@ export BOLD='\033[1m'
 export DIM='\033[2m'
 
 # 临时文件
-export NETSIM_DIR="/tmp/netsim"
-export PHASE_FILE="$NETSIM_DIR/phase.txt"
-export MODE_FILE="$NETSIM_DIR/mode.txt"
-export PROBE_FILE="$NETSIM_DIR/probe.txt"
-export RUNNING_FLAG="$NETSIM_DIR/running"
-export CURRENT_CONFIG="$NETSIM_DIR/current.txt"
+sanitize_netsim_id() {
+    local raw="${1:-default}"
+    printf '%s' "$raw" | tr -c 'A-Za-z0-9._-' '_'
+}
+
+set_netsim_run_id() {
+    local raw="${1:-default}"
+    local safe
+    safe="$(sanitize_netsim_id "$raw")"
+
+    export NETSIM_RUN_ID="$raw"
+    export NETSIM_DIR="${NETSIM_BASE_DIR:-/tmp}/netsim_${safe}"
+    export PHASE_FILE="$NETSIM_DIR/phase.txt"
+    export MODE_FILE="$NETSIM_DIR/mode.txt"
+    export PROBE_FILE="$NETSIM_DIR/probe.txt"
+    export RUNNING_FLAG="$NETSIM_DIR/running"
+    export CURRENT_CONFIG="$NETSIM_DIR/current.txt"
+}
+
+set_netsim_run_id "${NETSIM_RUN_ID:-default}"
 
 # 默认参数
 export DEFAULT_INTERFACE="lo"
@@ -64,8 +78,8 @@ get_probe_target() {
 
 # 初始化目录
 init_netsim_dir() {
+    rm -rf "$NETSIM_DIR"
     mkdir -p "$NETSIM_DIR"
-    rm -f "$PHASE_FILE" "$MODE_FILE" "$PROBE_FILE" "$CURRENT_CONFIG"
 }
 
 # 清理函数

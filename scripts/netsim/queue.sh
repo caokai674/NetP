@@ -56,6 +56,41 @@ parse_queue_config() {
     IFS=':' read -r Q_NAME Q_RATE Q_BURST Q_LIMIT Q_TARGET Q_DESC <<< "$config"
 }
 
+extract_qdisc_block() {
+    local stats="$1"
+    local handle="$2"
+
+    awk -v handle="$handle" '
+        $1 == "qdisc" {
+            in_block = ($3 == handle)
+        }
+        in_block {
+            print
+        }
+    ' <<< "$stats"
+}
+
+extract_backlog_bytes_from_stats() {
+    local stats="$1"
+    local value
+    value=$(sed -n 's/.*backlog \([0-9]*\)b.*/\1/p' <<< "$stats" | head -1)
+    echo "${value:-0}"
+}
+
+extract_backlog_packets_from_stats() {
+    local stats="$1"
+    local value
+    value=$(sed -n 's/.*backlog [0-9]*b \([0-9]*\)p.*/\1/p' <<< "$stats" | head -1)
+    echo "${value:-0}"
+}
+
+extract_drops_from_stats() {
+    local stats="$1"
+    local value
+    value=$(sed -n 's/.*dropped \([0-9]*\).*/\1/p' <<< "$stats" | head -1)
+    echo "${value:-0}"
+}
+
 # =============================================================================
 # 设置队列因果机制（完整版）
 #
@@ -559,6 +594,10 @@ get_queue_stats() {
         # IFB 模式：从 IFB 设备读取统计
         local ifb_stats
         ifb_stats=$(tc -s qdisc show dev ifb0 2>/dev/null)
+        local high_qdisc_stats
+        high_qdisc_stats=$(extract_qdisc_block "$ifb_stats" "10:")
+        local low_qdisc_stats
+        low_qdisc_stats=$(extract_qdisc_block "$ifb_stats" "20:")
 
         # 从 HTB class 读取统计
         local class1_stats
@@ -580,8 +619,10 @@ get_queue_stats() {
 
         # 从 fq_codel 读取 backlog
         if [ -n "$ifb_stats" ]; then
-            backlog_bytes=$(echo "$ifb_stats" | sed -n 's/.*backlog \([0-9]*\)b.*/\1/p' | head -1)
-            backlog_packets=$(echo "$ifb_stats" | sed -n 's/.*backlog [0-9]*b \([0-9]*\)p.*/\1/p' | head -1)
+            backlog_bytes=$(( $(extract_backlog_bytes_from_stats "$high_qdisc_stats") + $(extract_backlog_bytes_from_stats "$low_qdisc_stats") ))
+            backlog_packets=$(( $(extract_backlog_packets_from_stats "$high_qdisc_stats") + $(extract_backlog_packets_from_stats "$low_qdisc_stats") ))
+            high_drops=$(extract_drops_from_stats "$high_qdisc_stats")
+            low_drops=$(extract_drops_from_stats "$low_qdisc_stats")
         fi
 
         drops=$((${high_drops:-0} + ${low_drops:-0}))
@@ -591,6 +632,8 @@ get_queue_stats() {
     elif [ -f "$CURRENT_CONFIG" ] && grep -q "ifb_single" "$CURRENT_CONFIG"; then
         local ifb_stats
         ifb_stats=$(tc -s qdisc show dev ifb0 2>/dev/null)
+        local qdisc_stats
+        qdisc_stats=$(extract_qdisc_block "$ifb_stats" "10:")
 
         local class_stats
         class_stats=$(tc -s class show dev ifb0 classid 1:1 2>/dev/null)
@@ -601,8 +644,9 @@ get_queue_stats() {
         fi
 
         if [ -n "$ifb_stats" ]; then
-            backlog_bytes=$(echo "$ifb_stats" | sed -n 's/.*backlog \([0-9]*\)b.*/\1/p' | head -1)
-            backlog_packets=$(echo "$ifb_stats" | sed -n 's/.*backlog [0-9]*b \([0-9]*\)p.*/\1/p' | head -1)
+            backlog_bytes=$(extract_backlog_bytes_from_stats "$qdisc_stats")
+            backlog_packets=$(extract_backlog_packets_from_stats "$qdisc_stats")
+            low_drops=$(extract_drops_from_stats "$qdisc_stats")
         fi
 
         drops=${low_drops:-0}

@@ -21,6 +21,7 @@ CAPTURE_DSCP="auto"
 WEIGHT_FILE="/var/netpredictor/weights.bin"
 BACKUP_WEIGHT_FILE=""
 WEIGHT_EXISTED=0
+ACTIVE_NETPREDICTOR_PID=""
 
 usage() {
     cat <<HELP
@@ -67,6 +68,10 @@ parse_args() {
     if [ -z "$PROFILE" ]; then
         PROFILE=$(scenario_to_profile "$SCENARIO")
     fi
+    case "$PROFILE" in
+        predictive|qos|defense) ;;
+        *) fail "未知 profile: $PROFILE" ;;
+    esac
     if [ -z "$SAVE_DIR" ]; then
         SAVE_DIR=$(default_save_dir "ab_${SCENARIO}")
     fi
@@ -74,14 +79,27 @@ parse_args() {
         warm|cold) ;;
         *) fail "--startup-mode 仅支持 warm|cold" ;;
     esac
+    case "$CAPTURE_DSCP" in
+        auto|on|off) ;;
+        *) fail "--capture-dscp 仅支持 auto|on|off" ;;
+    esac
 }
 
 cleanup_all() {
     local code=$?
-    pkill -9 -f "${ROOT_DIR}/netpredictor" 2>/dev/null || true
+    if [ -n "${ACTIVE_NETPREDICTOR_PID:-}" ] && kill -0 "$ACTIVE_NETPREDICTOR_PID" 2>/dev/null; then
+        kill "$ACTIVE_NETPREDICTOR_PID" 2>/dev/null || true
+        wait "$ACTIVE_NETPREDICTOR_PID" 2>/dev/null || true
+    fi
     cleanup_queue "$INTERFACE" 2>/dev/null || true
     restore_weights
     exit "$code"
+}
+
+ensure_no_running_netpredictor() {
+    local pids
+    pids=$(pgrep -x netpredictor 2>/dev/null || true)
+    [ -z "$pids" ] || fail "检测到已有 netpredictor 进程在运行，请先停止后再执行 A/B"
 }
 
 prepare_cold_weights() {
@@ -114,6 +132,10 @@ restore_weights() {
 run_phase() {
     local label="$1"
     local phase_dir="$SAVE_DIR/$label"
+    local phase_run_id
+    phase_run_id=$(default_netsim_run_id "ab_${SCENARIO}_${label}")
+
+    set_netsim_run_id "$phase_run_id"
     ensure_dir "$phase_dir"
     ensure_dir "$phase_dir/traffic"
 
@@ -121,6 +143,7 @@ run_phase() {
     "$ROOT_DIR/scripts/demo/traffic.sh" --interface "$INTERFACE" --target "$TARGET" --duration 3 --profile "$PROFILE" --out-dir "$phase_dir/traffic" --precheck-only
 
     local np_pid=""
+    ensure_no_running_netpredictor
     if [ "$label" = "treatment" ]; then
         log_info "[$label] 启动 NetPredictor"
         (
@@ -128,6 +151,7 @@ run_phase() {
             ./netpredictor "$INTERFACE" --silent >"$phase_dir/netpredictor.log" 2>&1
         ) &
         np_pid=$!
+        ACTIVE_NETPREDICTOR_PID="$np_pid"
         sleep 2
         kill -0 "$np_pid" 2>/dev/null || fail "[$label] netpredictor 启动失败"
 
@@ -135,9 +159,6 @@ run_phase() {
             log_info "[$label] 热身 ${WARMUP}s"
             sleep "$WARMUP"
         fi
-    else
-        pkill -9 -f "${ROOT_DIR}/netpredictor" 2>/dev/null || true
-        sleep 1
     fi
 
     log_info "[$label] 启动指标采样"
@@ -160,6 +181,7 @@ run_phase() {
     if [ -n "$np_pid" ]; then
         kill "$np_pid" 2>/dev/null || true
         wait "$np_pid" 2>/dev/null || true
+        ACTIVE_NETPREDICTOR_PID=""
     fi
 
     "$ROOT_DIR/scripts/demo/report.sh" --run-dir "$phase_dir" --label "$label" >/dev/null

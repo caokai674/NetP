@@ -41,6 +41,11 @@ default_save_dir() {
     echo "$ROOT_DIR/logs/${prefix}_$(timestamp_compact)"
 }
 
+default_netsim_run_id() {
+    local prefix="$1"
+    echo "${prefix}_$(timestamp_compact)_$$"
+}
+
 route_iface_for_target() {
     local target="$1"
     ip route get "$target" 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}'
@@ -72,12 +77,15 @@ read_bpf_stats_json() {
         return 1
     fi
 
-    bpftool -j map dump name stats_map 2>/dev/null | python3 - <<'PY'
-import json, sys
+    bpftool -j map dump name stats_map 2>/dev/null | python3 -c '
+import json
+import sys
+
 try:
     data = json.load(sys.stdin)
 except Exception:
     sys.exit(1)
+
 values = {}
 for item in data:
     key = item.get("key")
@@ -89,9 +97,10 @@ for item in data:
     if key is None:
         continue
     values[int(key)] = int(value)
-for k in sorted(values):
-    print(f"{k}={values[k]}")
-PY
+
+for key in sorted(values):
+    print(f"{key}={values[key]}")
+'
 }
 
 write_json_file() {

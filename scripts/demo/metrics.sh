@@ -37,6 +37,10 @@ parse_args() {
     [ -n "$INTERFACE" ] || fail "必须指定 --interface"
     [ -n "$OUT_DIR" ] || fail "必须指定 --out-dir"
     [[ "$DURATION" =~ ^[0-9]+$ ]] || fail "--duration 必须为数字"
+    case "$CAPTURE_DSCP" in
+        auto|on|off) ;;
+        *) fail "--capture-dscp 仅支持 auto|on|off" ;;
+    esac
 }
 
 start_dscp_capture() {
@@ -94,6 +98,7 @@ label,timestamp,elapsed,scenario,backlog_bytes,backlog_pkts,drops,overlimits,hig
 CSV
 
     local dscp_pid=""
+    local bpf_available_any=0
     if dscp_pid=$(start_dscp_capture); then
         log_info "DSCP 抓包已启动"
     fi
@@ -110,6 +115,9 @@ CSV
         IFS=':' read -r backlog_bytes backlog_pkts drops overlimits high_pkts high_drops low_pkts low_drops <<< "$stats_line"
 
         load_bpf_metrics
+        if [ "${BPF_AVAILABLE:-0}" -eq 1 ]; then
+            bpf_available_any=1
+        fi
         local predicted high_risk qos_applied real_loss clone_sent clone_blocked gating_fast gating_slow rtt_sum rtt_count tp_sum tp_count
         predicted=$(get_stat 3)
         high_risk=$(get_stat 4)
@@ -189,7 +197,7 @@ ENV
 {
   "label": "${LABEL}",
   "scenario": "${SCENARIO}",
-  "bpf_metrics": $([ "${BPF_AVAILABLE:-0}" -eq 1 ] && echo 'true' || echo 'false'),
+  "bpf_metrics": $([ "$bpf_available_any" -eq 1 ] && echo 'true' || echo 'false'),
   "dscp_capture": "${dscp_capture_status}",
   "dscp_packets": ${dscp_packets}
 }

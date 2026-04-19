@@ -192,7 +192,7 @@ format_quiet_line() {
     local backlog_bytes backlog_pkts drops overlimits high_pkts high_drops low_pkts low_drops
     IFS=':' read -r backlog_bytes backlog_pkts drops overlimits high_pkts high_drops low_pkts low_drops <<< "$stats_line"
 
-    printf '\r[%s] %3ss/%3ss | %-18s | load=%3s%% | bw=%5skbit | q=%4sp | drop=%-6s | ovl=%-6s | qos=%-6s' \
+    printf '\r[%s] %3ss/%3ss | %-18s | load=%3s%% | bw=%5skbit | q=%4sp | drop=%-6s | ovl=%-6s | hi=%-7s' \
         "$SCENARIO" "$elapsed" "$remaining" "$phase_desc" "$load_percent" "$effective_bw" \
         "$backlog_pkts" "$drops" "$overlimits" "$high_pkts"
 }
@@ -516,6 +516,12 @@ cleanup_causal() {
 
 main() {
     parse_args "$@"
+
+    if [ -n "${NETSIM_RUN_ID:-}" ]; then
+        set_netsim_run_id "$NETSIM_RUN_ID"
+    else
+        set_netsim_run_id "causal_${SCENARIO}_$(date +%Y%m%d_%H%M%S)_$$"
+    fi
 
     if [ "$EUID" -ne 0 ]; then
         echo -e "${RED}请使用 sudo 运行此脚本${NC}"
