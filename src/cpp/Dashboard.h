@@ -1585,8 +1585,12 @@ private:
             read_stat(STAT_QOS_APPLIED, qos);
             read_stat(STAT_CLONE_SENT, clone);
             read_stat(STAT_CLONE_BLOCKED, block);
-            read_stat(12, gating_fast);
-            read_stat(13, gating_slow);
+            read_stat(STAT_GATING_FAST_PATH, gating_fast);
+            read_stat(STAT_GATING_SLOW_PATH, gating_slow);
+            if (gating_fast == 0 && gating_slow == 0) {
+                read_stat(STAT_GATING_FAST_PATH_LEGACY, gating_fast);
+                read_stat(STAT_GATING_SLOW_PATH_LEGACY, gating_slow);
+            }
         }
 
         float high_risk_pct = predicted > 0 ? (high_risk * 100.0f) / predicted : 0;

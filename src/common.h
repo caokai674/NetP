@@ -42,6 +42,10 @@
 #define STAT_SMALL_PKT_SKIP    10  /* 小包跳过次数 */
 #define STAT_FULL_PATH_COUNT   11  /* 完整路径处理次数 */
 
+/* 历史版本门控统计索引（兼容旧实验数据）*/
+#define STAT_GATING_FAST_PATH_LEGACY 12  /* 旧版门控快速路径计数 */
+#define STAT_GATING_SLOW_PATH_LEGACY 13  /* 旧版门控慢速路径计数 */
+
 /* --------------------------------------------------------------------------
  * 第一部分：神经网络结构参数
  *

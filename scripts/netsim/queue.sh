@@ -70,6 +70,37 @@ parse_queue_config() {
 #   $2 - 队列配置字符串
 #   $3 - 基础传播延迟 (ms)，可选
 # =============================================================================
+netsim_use_dscp_aware() {
+    if [ "${NETSIM_DSCP_AWARE:-0}" = "1" ]; then
+        return 0
+    fi
+
+    case "${SCENARIO:-}" in
+        demo_qos)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+setup_queue_police_single() {
+    local iface="$1"
+    local total_rate="$2"
+    local total_burst="$3"
+
+    local burst_bytes=$((total_burst * 1024))
+    [ "$burst_bytes" -lt 1600 ] && burst_bytes=1600
+
+    tc filter del dev "$iface" egress prio 65535 2>/dev/null || true
+    tc filter add dev "$iface" egress prio 65535 protocol all matchall \
+        action police rate "${total_rate}kbit" burst "${burst_bytes}" \
+        conform-exceed pass/drop 2>/dev/null || true
+
+    echo "  [兼容模式] 单通道 police: ${total_rate}kbit/s"
+}
+
 setup_queue_htb() {
     local iface="$1"
     local config="$2"
@@ -109,22 +140,32 @@ setup_queue_htb() {
         # =========================================================================
 
         echo "  [clsact 兼容模式] 检测到 NetPredictor BPF 程序"
-        echo "  使用 IFB 方案实现 DSCP 优先级队列"
+        echo "  使用 IFB 方案实现兼容整形"
 
         # 保存配置信息供后续使用
         CLSACT_COMPAT_MODE=true
         export CLSACT_COMPAT_MODE
 
-        # 调用 IFB 方案（替代 setup_queue_dscp_aware）
-        setup_queue_ifb "$iface" "$effective_rate" "$Q_BURST" "$Q_LIMIT" "$Q_TARGET"
+        local compat_mode="ifb_single"
+        if netsim_use_dscp_aware; then
+            compat_mode="ifb_dscp"
+        fi
 
-        echo "  上行限速: ${effective_rate} kbit/s (IFB + HTB)"
-        echo "$Q_NAME:$effective_rate:$Q_BURST:$Q_LIMIT:$Q_TARGET:ifb" > "$CURRENT_CONFIG"
+        if setup_queue_ifb "$iface" "$effective_rate" "$Q_BURST" "$Q_LIMIT" "$Q_TARGET" "$compat_mode"; then
+            echo "  上行限速: ${effective_rate} kbit/s (IFB + HTB)"
+            echo "$Q_NAME:$effective_rate:$Q_BURST:$Q_LIMIT:$Q_TARGET:$compat_mode" > "$CURRENT_CONFIG"
+        else
+            compat_mode="clsact_single"
+            setup_queue_police_single "$iface" "$effective_rate" "$Q_BURST"
+            echo "$Q_NAME:$effective_rate:$Q_BURST:$Q_LIMIT:$Q_TARGET:$compat_mode" > "$CURRENT_CONFIG"
+        fi
 
         # 传播延迟现在可以支持了
         if [ "$prop_delay" -gt 0 ]; then
             tc qdisc add dev ifb0 parent 10: handle 100: netem delay "${prop_delay}ms" 2>/dev/null || true
-            tc qdisc add dev ifb0 parent 20: handle 200: netem delay "${prop_delay}ms" 2>/dev/null || true
+            if [ "$compat_mode" = "ifb_dscp" ]; then
+                tc qdisc add dev ifb0 parent 20: handle 200: netem delay "${prop_delay}ms" 2>/dev/null || true
+            fi
             echo "  [IFB 模式] 已添加传播延迟: ${prop_delay}ms"
         fi
     else
@@ -247,12 +288,12 @@ setup_queue_ifb() {
     local total_burst="$3"
     local queue_limit="$4"
     local queue_target="$5"
+    local mode="${6:-ifb_single}"
 
     # 加载 IFB 模块并启用设备
     if ! modprobe ifb numifbs=1 2>/dev/null; then
-        echo "  警告: IFB 模块不可用，回退到 Police Filter 模式"
-        setup_queue_dscp_aware "$iface" "$total_rate" "$total_burst"
-        return
+        echo "  警告: IFB 模块不可用，无法使用 IFB 兼容模式"
+        return 1
     fi
 
     ip link set dev ifb0 up 2>/dev/null || {
@@ -263,48 +304,59 @@ setup_queue_ifb() {
     # 清理 IFB 旧配置
     tc qdisc del dev ifb0 root 2>/dev/null || true
 
-    # 在 IFB 上设置 HTB root qdisc
-    tc qdisc add dev ifb0 root handle 1: htb default 2
-
-    # 带宽分配：80% 高优先级，20% 低优先级
-    local high_rate=$((total_rate * 80 / 100))
-    local low_rate=$((total_rate * 20 / 100))
-
-    # 创建 HTB class
-    tc class add dev ifb0 parent 1: classid 1:1 htb \
-        rate "${high_rate}kbit" ceil "${high_rate}kbit" burst "${total_burst}kb"
-
-    tc class add dev ifb0 parent 1: classid 1:2 htb \
-        rate "${low_rate}kbit" ceil "${low_rate}kbit" burst "${total_burst}kb"
-
-    # 叶子队列：fq_codel（产生真实排队延迟）
-    tc qdisc add dev ifb0 parent 1:1 handle 10: fq_codel \
-        limit "$queue_limit" target "${queue_target}ms" interval 100ms flows 1024
-
-    tc qdisc add dev ifb0 parent 1:2 handle 20: fq_codel \
-        limit $((queue_limit / 4)) target "${queue_target}ms" interval 100ms flows 1024
-
-    # 在 IFB 上设置 DSCP 分类器
-    tc filter add dev ifb0 parent 1: protocol ip prio 1 \
-        u32 match ip tos 0xb8 0xfc flowid 1:1
-
-    tc filter add dev ifb0 parent 1: protocol ip prio 1 \
-        u32 match ip tos 0xe0 0xfc flowid 1:1
-
-    tc filter add dev ifb0 parent 1: protocol all prio 2 \
-        matchall flowid 1:2
-
     # 清理物理接口旧 filter
     tc filter del dev "$iface" egress prio 100 2>/dev/null || true
     tc filter del dev "$iface" egress prio 200 2>/dev/null || true
     tc filter del dev "$iface" egress prio 65535 2>/dev/null || true
 
+    if [ "$mode" = "ifb_dscp" ]; then
+        # 在 IFB 上设置 HTB root qdisc
+        tc qdisc add dev ifb0 root handle 1: htb default 2
+
+        # 带宽分配：80% 高优先级，20% 低优先级
+        local high_rate=$((total_rate * 80 / 100))
+        local low_rate=$((total_rate * 20 / 100))
+
+        # 创建 HTB class
+        tc class add dev ifb0 parent 1: classid 1:1 htb \
+            rate "${high_rate}kbit" ceil "${high_rate}kbit" burst "${total_burst}kb"
+
+        tc class add dev ifb0 parent 1: classid 1:2 htb \
+            rate "${low_rate}kbit" ceil "${low_rate}kbit" burst "${total_burst}kb"
+
+        # 叶子队列：fq_codel（产生真实排队延迟）
+        tc qdisc add dev ifb0 parent 1:1 handle 10: fq_codel \
+            limit "$queue_limit" target "${queue_target}ms" interval 100ms flows 1024
+
+        tc qdisc add dev ifb0 parent 1:2 handle 20: fq_codel \
+            limit $((queue_limit / 4)) target "${queue_target}ms" interval 100ms flows 1024
+
+        # 在 IFB 上设置 DSCP 分类器
+        tc filter add dev ifb0 parent 1: protocol ip prio 1 \
+            u32 match ip tos 0xb8 0xfc flowid 1:1
+
+        tc filter add dev ifb0 parent 1: protocol ip prio 1 \
+            u32 match ip tos 0xe0 0xfc flowid 1:1
+
+        tc filter add dev ifb0 parent 1: protocol all prio 2 \
+            matchall flowid 1:2
+
+        echo "  [IFB 模式] DSCP 分流: 高优先级 ${high_rate}kbit/s, 低优先级 ${low_rate}kbit/s"
+        echo "  [IFB 模式] 队列深度: ${queue_limit} 包, target: ${queue_target}ms"
+    else
+        tc qdisc add dev ifb0 root handle 1: htb default 1
+        tc class add dev ifb0 parent 1: classid 1:1 htb \
+            rate "${total_rate}kbit" ceil "${total_rate}kbit" burst "${total_burst}kb"
+        tc qdisc add dev ifb0 parent 1:1 handle 10: fq_codel \
+            limit "$queue_limit" target "${queue_target}ms" interval 100ms flows 1024
+
+        echo "  [IFB 模式] 单通道整形: ${total_rate}kbit/s"
+        echo "  [IFB 模式] 队列深度: ${queue_limit} 包, target: ${queue_target}ms"
+    fi
+
     # 在物理接口上设置 mirred redirect
     tc filter add dev "$iface" egress prio 100 protocol all matchall \
         action mirred egress redirect dev ifb0
-
-    echo "  [IFB 模式] 高优先级: ${high_rate}kbit/s, 低优先级: ${low_rate}kbit/s"
-    echo "  [IFB 模式] 队列深度: ${queue_limit} 包, target: ${queue_target}ms"
 }
 
 # =============================================================================
@@ -429,7 +481,7 @@ adjust_bandwidth() {
         fi
 
         # 检查是否使用 IFB 模式
-        if [ -f "$CURRENT_CONFIG" ] && grep -q "ifb" "$CURRENT_CONFIG"; then
+        if [ -f "$CURRENT_CONFIG" ] && grep -q "ifb_dscp" "$CURRENT_CONFIG"; then
             # IFB 模式：修改 IFB 上的 HTB class
             local high_rate=$((effective_rate * 80 / 100))
             local low_rate=$((effective_rate * 20 / 100))
@@ -440,9 +492,15 @@ adjust_bandwidth() {
             tc class change dev ifb0 parent 1: classid 1:2 htb \
                 rate "${low_rate}kbit" ceil "${low_rate}kbit" burst "${saved_burst}kb" 2>/dev/null || true
 
+        elif [ -f "$CURRENT_CONFIG" ] && grep -q "ifb_single" "$CURRENT_CONFIG"; then
+            tc class change dev ifb0 parent 1: classid 1:1 htb \
+                rate "${effective_rate}kbit" ceil "${effective_rate}kbit" burst "${saved_burst}kb" 2>/dev/null || true
+
         elif [ -f "$CURRENT_CONFIG" ] && grep -q "clsact_dscp" "$CURRENT_CONFIG"; then
             # DSCP 感知模式：重新设置多层 filter
             setup_queue_dscp_aware "$iface" "$effective_rate" "$saved_burst"
+        elif [ -f "$CURRENT_CONFIG" ] && grep -q "clsact_single" "$CURRENT_CONFIG"; then
+            setup_queue_police_single "$iface" "$effective_rate" "$saved_burst"
         else
             # 传统单层 police 模式
             tc filter del dev "$iface" egress prio 65535 2>/dev/null || true
@@ -497,7 +555,7 @@ get_queue_stats() {
     local low_drops=0
 
     # 检查是否使用 IFB 模式
-    if [ -f "$CURRENT_CONFIG" ] && grep -q "ifb" "$CURRENT_CONFIG"; then
+    if [ -f "$CURRENT_CONFIG" ] && grep -q "ifb_dscp" "$CURRENT_CONFIG"; then
         # IFB 模式：从 IFB 设备读取统计
         local ifb_stats
         ifb_stats=$(tc -s qdisc show dev ifb0 2>/dev/null)
@@ -529,6 +587,26 @@ get_queue_stats() {
         drops=$((${high_drops:-0} + ${low_drops:-0}))
 
         echo "${backlog_bytes:-0}:${backlog_packets:-0}:${drops:-0}:${overlimits:-0}:${high_pkts:-0}:${high_drops:-0}:${low_pkts:-0}:${low_drops:-0}"
+        return
+    elif [ -f "$CURRENT_CONFIG" ] && grep -q "ifb_single" "$CURRENT_CONFIG"; then
+        local ifb_stats
+        ifb_stats=$(tc -s qdisc show dev ifb0 2>/dev/null)
+
+        local class_stats
+        class_stats=$(tc -s class show dev ifb0 classid 1:1 2>/dev/null)
+
+        if [ -n "$class_stats" ]; then
+            low_pkts=$(echo "$class_stats" | sed -n 's/.*Sent [0-9]* bytes \([0-9]*\) pkt.*/\1/p')
+            low_drops=$(echo "$class_stats" | sed -n 's/.*dropped \([0-9]*\).*/\1/p')
+        fi
+
+        if [ -n "$ifb_stats" ]; then
+            backlog_bytes=$(echo "$ifb_stats" | sed -n 's/.*backlog \([0-9]*\)b.*/\1/p' | head -1)
+            backlog_packets=$(echo "$ifb_stats" | sed -n 's/.*backlog [0-9]*b \([0-9]*\)p.*/\1/p' | head -1)
+        fi
+
+        drops=${low_drops:-0}
+        echo "${backlog_bytes:-0}:${backlog_packets:-0}:${drops:-0}:${overlimits:-0}:0:0:${low_pkts:-0}:${low_drops:-0}"
         return
     fi
 

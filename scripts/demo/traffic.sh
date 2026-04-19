@@ -11,6 +11,7 @@ DURATION=60
 PROFILE="predictive"
 OUT_DIR=""
 PRECHECK_ONLY=0
+LAST_CLIENT_PID=""
 
 usage() {
     cat <<HELP
@@ -64,7 +65,7 @@ run_client() {
         cd "$OUT_DIR"
         iperf3 "$@" -J >"$json_path" 2>"$log_path"
     ) &
-    echo $!
+    LAST_CLIENT_PID=$!
 }
 
 main() {
@@ -80,15 +81,20 @@ main() {
     local pids=()
     case "$PROFILE" in
         predictive)
-            pids+=("$(run_client tcp_bulk -4 -c "$TARGET" -t "$DURATION" -P 4)")
+            run_client tcp_bulk -4 -c "$TARGET" -t "$DURATION" -P 4
+            pids+=("$LAST_CLIENT_PID")
             ;;
         qos)
-            pids+=("$(run_client tcp_bulk -4 -c "$TARGET" -t "$DURATION" -P 4)")
-            pids+=("$(run_client udp_guard -4 -u -c "$TARGET" -t "$DURATION" -b 700K)")
+            run_client tcp_bulk -4 -c "$TARGET" -t "$DURATION" -P 4
+            pids+=("$LAST_CLIENT_PID")
+            run_client udp_guard -4 -u -c "$TARGET" -t "$DURATION" -b 700K
+            pids+=("$LAST_CLIENT_PID")
             ;;
         defense)
-            pids+=("$(run_client tcp_bulk_a -4 -c "$TARGET" -t "$DURATION" -P 6)")
-            pids+=("$(run_client tcp_bulk_b -4 -c "$TARGET" -t "$DURATION" -P 2)")
+            run_client tcp_bulk_a -4 -c "$TARGET" -t "$DURATION" -P 6
+            pids+=("$LAST_CLIENT_PID")
+            run_client tcp_bulk_b -4 -c "$TARGET" -t "$DURATION" -P 2
+            pids+=("$LAST_CLIENT_PID")
             ;;
         *)
             fail "未知 profile: $PROFILE"
