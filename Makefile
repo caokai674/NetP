@@ -8,12 +8,12 @@ CXX := g++
 
 CXXFLAGS := -O3 -g -Wall -std=c++17 \
             -march=native \
-            -flto \
+            -flto=auto \
             -ffast-math \
             -fno-plt \
             -m64
 
-LDFLAGS := -lbpf -lelf -pthread -flto
+LDFLAGS := -lbpf -lelf -pthread -flto=auto
 
 BPF_OBJ := src/bpf/core.bpf.o
 USER_BIN := netpredictor

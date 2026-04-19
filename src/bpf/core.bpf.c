@@ -161,7 +161,7 @@ struct {
  */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 32);
+    __uint(max_entries, STAT_MAP_MAX_ENTRIES);
     __type(key, u32);
     __type(value, u64);
 } stats_map SEC(".maps");
@@ -970,8 +970,8 @@ int net_predictor(struct __sk_buff *skb) {
         static u64 sample_counter = 0;
         if ((++sample_counter & 0x9) == 0) {
             u32 rtt_us = btsk->srtt_us >> 3;
-            update_stat_n(30, rtt_us);  /* STAT_RTT_SUM_US */
-            update_stat(31);             /* STAT_RTT_COUNT */
+            update_stat_n(STAT_RTT_SUM_US, rtt_us);
+            update_stat(STAT_RTT_COUNT);
         }
 
         /* 估算 Pacing Rate（物理带宽容量）*/
@@ -981,8 +981,8 @@ int net_predictor(struct __sk_buff *skb) {
         /* 统计吞吐量数据用于实验模式（采样：每 10 个包统计一次）*/
         if ((sample_counter & 0x9) == 0) {
             u64 throughput_kbps = pacing_rate_bps >> 10;
-            update_stat_n(32, (u32)throughput_kbps);  /* STAT_THROUGHPUT_SUM */
-            update_stat(33);                           /* STAT_THROUGHPUT_COUNT */
+            update_stat_n(STAT_THROUGHPUT_SUM, (u32)throughput_kbps);
+            update_stat(STAT_THROUGHPUT_COUNT);
         }
 
         /* 检测真实丢包：比较重传计数器

@@ -41,8 +41,6 @@
 #define STAT_FAST_PATH_SKIP    9   /* 快速路径跳过次数 */
 #define STAT_SMALL_PKT_SKIP    10  /* 小包跳过次数 */
 #define STAT_FULL_PATH_COUNT   11  /* 完整路径处理次数 */
-#define STAT_GATING_FAST_PATH  12  /* 门控快速路径计数 */
-#define STAT_GATING_SLOW_PATH  13  /* 门控慢速路径计数 */
 
 /* --------------------------------------------------------------------------
  * 第一部分：神经网络结构参数
@@ -437,6 +435,9 @@ struct report_ctx {
 #define STAT_RTT_COUNT         31   /* RTT 采样次数 */
 #define STAT_THROUGHPUT_SUM    32   /* 吞吐量累计值（Kbps）*/
 #define STAT_THROUGHPUT_COUNT  33   /* 吞吐量采样次数 */
+
+/* stats_map 的容量需要覆盖最大索引 33 */
+#define STAT_MAP_MAX_ENTRIES   34
 
 /* --------------------------------------------------------------------------
  * 第十二部分补充：UDP 机械门控参数
