@@ -8,6 +8,7 @@ DURATION_PER_PHASE=1200
 WARMUP_SECONDS=0
 STARTUP_MODE="warm"
 CAPTURE_DSCP="off"
+PREWARM_DURATION=1200
 
 usage() {
     cat <<'EOF'
@@ -19,7 +20,8 @@ Example:
   ./test.sh eth0 1.2.3.4 ./logs/final_2h_manual
 
 Environment variables:
-  SKIP_BUILD=1   Skip "make cleanall && make"
+  SKIP_BUILD=1     Skip "make cleanall && make"
+  SKIP_PREWARM=1   Skip auto prewarm when weights file is missing
 EOF
 }
 
@@ -78,6 +80,7 @@ record_env() {
         echo "target_input=$TARGET_INPUT"
         echo "target_resolved=$TARGET"
         echo "duration_per_phase=$DURATION_PER_PHASE"
+        echo "prewarm_duration=$PREWARM_DURATION"
         echo "warmup_seconds=$WARMUP_SECONDS"
         echo "startup_mode=$STARTUP_MODE"
         echo "capture_dscp=$CAPTURE_DSCP"
@@ -100,6 +103,26 @@ record_env() {
         echo "[git]"
         git rev-parse HEAD || true
     } > "$RUN_ROOT/env.txt"
+}
+
+run_prewarm() {
+    local save_dir="$RUN_ROOT/00_prewarm"
+
+    echo "[INFO] /var/netpredictor/weights.bin not found"
+    echo "[INFO] Running prewarm before formal A/B test"
+
+    sudo "$ROOT_DIR/scripts/demo/run_demo.sh" "$IFACE" \
+        --target "$TARGET" \
+        --profile predictive \
+        --duration "$PREWARM_DURATION" \
+        --warmup 0 \
+        --capture-dscp off \
+        --save-dir "$save_dir"
+
+    if [ ! -f /var/netpredictor/weights.bin ]; then
+        echo "[ERROR] Prewarm finished but /var/netpredictor/weights.bin is still missing" >&2
+        exit 1
+    fi
 }
 
 run_phase() {
@@ -169,8 +192,13 @@ main() {
     fi
 
     if [ ! -f /var/netpredictor/weights.bin ] && [ "$STARTUP_MODE" = "warm" ]; then
-        echo "[WARN] /var/netpredictor/weights.bin not found"
-        echo "[WARN] Current run is not a true warm-start A/B test"
+        if [ "${SKIP_PREWARM:-0}" = "1" ]; then
+            echo "[WARN] /var/netpredictor/weights.bin not found"
+            echo "[WARN] Auto prewarm skipped (SKIP_PREWARM=1)"
+            echo "[WARN] Current run is not a true warm-start A/B test"
+        else
+            run_prewarm
+        fi
     fi
 
     run_phase "01" "demo_predictive" "predictive"
