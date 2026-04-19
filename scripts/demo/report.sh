@@ -44,17 +44,17 @@ summary_csv = os.path.join(run_dir, "summary.csv")
 
 rows = []
 if os.path.exists(metrics_path):
-    with open(metrics_path, newline="") as f:
-        rows = list(csv.DictReader(f))
+    with open(metrics_path, newline="") as fp:
+        rows = list(csv.DictReader(fp))
 
 meta = {}
 if os.path.exists(meta_path):
-    with open(meta_path) as f:
-        meta = json.load(f)
+    with open(meta_path) as fp:
+        meta = json.load(fp)
 
 last = rows[-1] if rows else {}
 
-def f(key, default=0.0):
+def metric_value(key, default=0.0):
     try:
         return float(last.get(key, default))
     except Exception:
@@ -69,8 +69,8 @@ iperf_receiver_mbps = 0.0
 iperf_retransmits = 0
 for path in glob.glob(os.path.join(run_dir, "traffic", "*.json")):
     try:
-        with open(path) as f:
-            data = json.load(f)
+        with open(path) as fp:
+            data = json.load(fp)
     except Exception:
         continue
     end = data.get("end", {})
@@ -89,23 +89,23 @@ summary = {
     "label": label,
     "scenario": last.get("scenario", meta.get("scenario", "")),
     "samples": len(rows),
-    "queue_drops_final": int(f("drops")),
-    "queue_overlimits_final": int(f("overlimits")),
+    "queue_drops_final": int(metric_value("drops")),
+    "queue_overlimits_final": int(metric_value("overlimits")),
     "queue_backlog_peak_bytes": queue_backlog_peak_bytes,
     "queue_backlog_peak_pkts": queue_backlog_peak_pkts,
-    "queue_high_pkts_final": int(f("high_pkts")),
-    "queue_high_drops_final": int(f("high_drops")),
-    "queue_low_pkts_final": int(f("low_pkts")),
-    "queue_low_drops_final": int(f("low_drops")),
-    "bpf_predicted_final": int(f("predicted")),
-    "bpf_high_risk_final": int(f("high_risk")),
-    "bpf_qos_applied_final": int(f("qos_applied")),
-    "bpf_real_loss_final": int(f("real_loss")),
-    "bpf_clone_sent_final": int(f("clone_sent")),
-    "bpf_clone_blocked_final": int(f("clone_blocked")),
+    "queue_high_pkts_final": int(metric_value("high_pkts")),
+    "queue_high_drops_final": int(metric_value("high_drops")),
+    "queue_low_pkts_final": int(metric_value("low_pkts")),
+    "queue_low_drops_final": int(metric_value("low_drops")),
+    "bpf_predicted_final": int(metric_value("predicted")),
+    "bpf_high_risk_final": int(metric_value("high_risk")),
+    "bpf_qos_applied_final": int(metric_value("qos_applied")),
+    "bpf_real_loss_final": int(metric_value("real_loss")),
+    "bpf_clone_sent_final": int(metric_value("clone_sent")),
+    "bpf_clone_blocked_final": int(metric_value("clone_blocked")),
     "bpf_gating_fast_ratio_avg": gating_ratio_avg,
-    "bpf_rtt_avg_ms_final": round(f("rtt_avg_ms"), 3),
-    "bpf_throughput_avg_mbps_final": round(f("throughput_avg_mbps"), 3),
+    "bpf_rtt_avg_ms_final": round(metric_value("rtt_avg_ms"), 3),
+    "bpf_throughput_avg_mbps_final": round(metric_value("throughput_avg_mbps"), 3),
     "iperf_sender_mbps_total": round(iperf_sender_mbps, 3),
     "iperf_receiver_mbps_total": round(iperf_receiver_mbps, 3),
     "iperf_retransmits_total": iperf_retransmits,
@@ -114,11 +114,11 @@ summary = {
     "bpf_metrics_available": bool(meta.get("bpf_metrics", False)),
 }
 
-with open(summary_json, "w") as f:
-    json.dump(summary, f, indent=2, sort_keys=True)
+with open(summary_json, "w") as fp:
+    json.dump(summary, fp, indent=2, sort_keys=True)
 
-with open(summary_csv, "w", newline="") as f:
-    writer = csv.writer(f)
+with open(summary_csv, "w", newline="") as fp:
+    writer = csv.writer(fp)
     writer.writerow(summary.keys())
     writer.writerow(summary.values())
 
@@ -134,8 +134,8 @@ lines = [
     f"iperf sender/receiver/retrans: {summary['iperf_sender_mbps_total']} / {summary['iperf_receiver_mbps_total']} Mbps / {summary['iperf_retransmits_total']}",
     f"dscp capture: {summary['dscp_capture']} ({summary['dscp_packets']} pkts)",
 ]
-with open(summary_txt, "w") as f:
-    f.write("\n".join(lines) + "\n")
+with open(summary_txt, "w") as fp:
+    fp.write("\n".join(lines) + "\n")
 PY
 
     log_info "摘要已生成: $RUN_DIR/summary.txt"
