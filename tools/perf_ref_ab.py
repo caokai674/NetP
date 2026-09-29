@@ -734,6 +734,7 @@ class Benchmark:
             "- System-wide perf counters include iperf3, kernel networking, interrupts and background work. They are same-host A/B evidence, not isolated eBPF instruction counts.",
             "- TC egress can observe GSO/TSO packets. Keep NIC offload settings unchanged; environment.txt records them when ethtool is available.",
             "- TCP RTT p99 is sampled from ss -tin at roughly 10 Hz.",
+            "- Every measured process starts from the same immutable model snapshot; online adaptation during the run is part of the system under test.",
             "- Treat an optimization as material when paired deltas have consistent sign and exceed run-to-run spread.",
             "",
         ]
