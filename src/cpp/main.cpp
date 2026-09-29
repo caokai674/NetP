@@ -97,7 +97,8 @@
 #include "TinyNN.h"        /* 轻量级神经网络：用户态训练和权重导出 */
 #include "Dashboard.h"     /* 实时监控仪表盘：类似 htop 的终端界面 */
 #include "AdaptiveGating.h" /* 自适应门控控制器：区分系统性盲区与随机噪声 */
-#include "ConfusionMatrixController.h" /* 混淆矩阵动态控制器：基于 TP/FP/FN/TN 调整阈值 */
+#include "ConfusionMatrixController.h"
+#include "BpfStats.h" /* 混淆矩阵动态控制器：基于 TP/FP/FN/TN 调整阈值 */
 
 /* --------------------------------------------------------------------------
  * 全局变量声明
@@ -1268,7 +1269,7 @@ void print_stats() {
     for (int i = 0; i < 9; i++) {
         __u32 key = i;
         __u64 value = 0;
-        if (bpf_map_lookup_elem(stats_map_fd, &key, &value) == 0) {
+        if (bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &value) == 0) {
             std::cout << stat_names[i] << ": " << value << std::endl;
         }
     }
@@ -1277,11 +1278,11 @@ void print_stats() {
     __u32 key;
 
     key = 9;
-    bpf_map_lookup_elem(stats_map_fd, &key, &fast_skip);
+    bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &fast_skip);
     key = 10;
-    bpf_map_lookup_elem(stats_map_fd, &key, &small_skip);
+    bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &small_skip);
     key = 11;
-    bpf_map_lookup_elem(stats_map_fd, &key, &full_path);
+    bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &full_path);
 
     __u64 total = fast_skip + small_skip + full_path;
     if (total > 0) {
@@ -1297,8 +1298,8 @@ void print_stats() {
     __u64 gating_fast = 0, gating_slow = 0;
     __u32 key_gating_fast = 20;
     __u32 key_gating_slow = 21;
-    bpf_map_lookup_elem(stats_map_fd, &key_gating_fast, &gating_fast);
-    bpf_map_lookup_elem(stats_map_fd, &key_gating_slow, &gating_slow);
+    bpf_percpu_u64_lookup_sum(stats_map_fd, &key_gating_fast, &gating_fast);
+    bpf_percpu_u64_lookup_sum(stats_map_fd, &key_gating_slow, &gating_slow);
 
     __u64 gating_total = gating_fast + gating_slow;
     if (gating_total > 0) {
@@ -1770,11 +1771,11 @@ int main(int argc, char *argv[]) {
             __u32 key;
 
             key = 21;
-            bpf_map_lookup_elem(stats_map_fd, &key, &gating_slow);
+            bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &gating_slow);
             key = 0;
-            bpf_map_lookup_elem(stats_map_fd, &key, &total_packets);
+            bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &total_packets);
             key = 6;
-            bpf_map_lookup_elem(stats_map_fd, &key, &real_loss);
+            bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &real_loss);
 
             g_adaptive_gating->update_kernel_stats(now_ns, gating_slow, total_packets, real_loss);
 
@@ -1799,9 +1800,9 @@ int main(int argc, char *argv[]) {
              *   漏报多（召回率低）→ 增加正样本训练，让模型学"异常"
              */
             uint64_t tp = 0, fp = 0, fn = 0;
-            key = STAT_DEBUG_TP; bpf_map_lookup_elem(stats_map_fd, &key, &tp);
-            key = STAT_DEBUG_FP; bpf_map_lookup_elem(stats_map_fd, &key, &fp);
-            key = STAT_DEBUG_FN; bpf_map_lookup_elem(stats_map_fd, &key, &fn);
+            key = STAT_DEBUG_TP; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &tp);
+            key = STAT_DEBUG_FP; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &fp);
+            key = STAT_DEBUG_FN; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &fn);
 
             /* 使用增量计算，只反映最近 1 秒的模型表现 */
             tcp_replay_buffer.update_boost_factor(tp, fp, fn);
@@ -1835,31 +1836,31 @@ int main(int argc, char *argv[]) {
                 __u64 rtt_sum=0, rtt_cnt=0, tp_sum=0, tp_cnt=0;
 
                 /* 读取核心统计 */
-                key = STAT_PACKETS; bpf_map_lookup_elem(stats_map_fd, &key, &packets);
-                key = STAT_TCP_FLOWS; bpf_map_lookup_elem(stats_map_fd, &key, &tcp_flows);
-                key = STAT_UDP_FLOWS; bpf_map_lookup_elem(stats_map_fd, &key, &udp_flows);
-                key = STAT_PREDICTED; bpf_map_lookup_elem(stats_map_fd, &key, &predicted);
-                key = STAT_HIGH_RISK; bpf_map_lookup_elem(stats_map_fd, &key, &high_risk);
-                key = STAT_QOS_APPLIED; bpf_map_lookup_elem(stats_map_fd, &key, &qos);
-                key = STAT_REAL_LOSS; bpf_map_lookup_elem(stats_map_fd, &key, &loss);
-                key = STAT_CLONE_SENT; bpf_map_lookup_elem(stats_map_fd, &key, &clones);
-                key = STAT_CLONE_BLOCKED; bpf_map_lookup_elem(stats_map_fd, &key, &blocked);
+                key = STAT_PACKETS; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &packets);
+                key = STAT_TCP_FLOWS; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &tcp_flows);
+                key = STAT_UDP_FLOWS; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &udp_flows);
+                key = STAT_PREDICTED; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &predicted);
+                key = STAT_HIGH_RISK; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &high_risk);
+                key = STAT_QOS_APPLIED; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &qos);
+                key = STAT_REAL_LOSS; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &loss);
+                key = STAT_CLONE_SENT; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &clones);
+                key = STAT_CLONE_BLOCKED; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &blocked);
 
                 /* 读取门控统计 */
-                key = STAT_GATING_FAST_PATH; bpf_map_lookup_elem(stats_map_fd, &key, &gating_f);
-                key = STAT_GATING_SLOW_PATH; bpf_map_lookup_elem(stats_map_fd, &key, &gating_s);
+                key = STAT_GATING_FAST_PATH; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &gating_f);
+                key = STAT_GATING_SLOW_PATH; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &gating_s);
 
                 /* 读取混淆矩阵 */
-                key = STAT_DEBUG_TP; bpf_map_lookup_elem(stats_map_fd, &key, &tp_val);
-                key = STAT_DEBUG_FP; bpf_map_lookup_elem(stats_map_fd, &key, &fp_val);
-                key = STAT_DEBUG_TN; bpf_map_lookup_elem(stats_map_fd, &key, &tn_val);
-                key = STAT_DEBUG_FN; bpf_map_lookup_elem(stats_map_fd, &key, &fn_val);
+                key = STAT_DEBUG_TP; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &tp_val);
+                key = STAT_DEBUG_FP; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &fp_val);
+                key = STAT_DEBUG_TN; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &tn_val);
+                key = STAT_DEBUG_FN; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &fn_val);
 
                 /* 读取 RTT 和吞吐量 */
-                key = STAT_RTT_SUM_US; bpf_map_lookup_elem(stats_map_fd, &key, &rtt_sum);
-                key = STAT_RTT_COUNT; bpf_map_lookup_elem(stats_map_fd, &key, &rtt_cnt);
-                key = STAT_THROUGHPUT_SUM; bpf_map_lookup_elem(stats_map_fd, &key, &tp_sum);
-                key = STAT_THROUGHPUT_COUNT; bpf_map_lookup_elem(stats_map_fd, &key, &tp_cnt);
+                key = STAT_RTT_SUM_US; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &rtt_sum);
+                key = STAT_RTT_COUNT; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &rtt_cnt);
+                key = STAT_THROUGHPUT_SUM; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &tp_sum);
+                key = STAT_THROUGHPUT_COUNT; bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &tp_cnt);
 
                 /* 计算派生指标 */
                 float fast_pct = (gating_f + gating_s > 0) ? gating_f * 100.0f / (gating_f + gating_s) : 0;
