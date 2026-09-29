@@ -29,5 +29,8 @@ jobs:
           if ! mountpoint -q /sys/fs/bpf; then
             sudo mount -t bpf bpf /sys/fs/bpf
           fi
-          sudo "/usr/lib/linux-tools/$(uname -r)/bpftool" prog load src/bpf/core.bpf.o /sys/fs/bpf/netp_ci type classifier
+          BPFTOOL_BIN="$(find /usr/lib/linux-tools -type f -name bpftool -perm -111 | sort -V | tail -n 1)"
+          test -n "$BPFTOOL_BIN"
+          echo "Using $BPFTOOL_BIN"
+          sudo "$BPFTOOL_BIN" prog load src/bpf/core.bpf.o /sys/fs/bpf/netp_ci type classifier
           sudo rm -f /sys/fs/bpf/netp_ci
