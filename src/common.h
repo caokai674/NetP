@@ -189,11 +189,13 @@ struct flow_ctx {
 
     /* 自适应采样缓存 */
     unsigned long long last_inference_ts;  /* 上次 AI 推理时间戳（纳秒）*/
+    unsigned long long fast_cache_until_ts;/* TCP 安全缓存有效期；期间跳过昂贵特征路径 */
     int cached_prob;                       /* 缓存的预测结果（0-100）*/
 
     /* 状态标志 */
-    unsigned char init_done;    /* 是否已完成初始化 */
-    unsigned char pad[3];       /* 内存对齐 */
+    unsigned char init_done;       /* 是否已完成初始化 */
+    unsigned char fast_cache_safe; /* 最近一次完整评估确认处于安全区 */
+    unsigned char pad[2];          /* 内存对齐 */
 
     /* 三线 EMA 系统（用于构建动力学特征）*/
     unsigned int fast_ema;      /* 快线 EMA（α=0.5）- 瞬时位置 */
@@ -264,6 +266,14 @@ struct control_policy {
 /* 热身期配置（收集初始训练样本）*/
 #define WARMUP_SAMPLE_RATE     25   /* 热身期采样率（更高以加速收集）*/
 #define WARMUP_TARGET_SAMPLES  1000  /* 热身期目标样本数 */
+
+/*
+ * TCP 稳态缓存窗口。
+ * 完整特征/控制评估确认安全后，同一流在该窗口内只做五元组解析 + flow_map 查询。
+ * 1ms 将逐包成本从“特征工程 + socket 状态 + NN 门控”降到一次 LRU hash lookup，
+ * 同时把策略变化/拥塞突变的额外反应延迟限制在毫秒级。
+ */
+#define FAST_CACHE_INTERVAL_NS 1000000ULL
 
 /* --------------------------------------------------------------------------
  * 第七部分：上报速率限制与优先级分离

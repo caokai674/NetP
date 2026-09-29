@@ -1,0 +1,37 @@
+name: NetP build
+
+on:
+  push:
+    branches:
+      - master
+      - "chatgpt/**"
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm linux-tools-common linux-tools-generic libbpf-dev libelf-dev zlib1g-dev g++ make
+          sudo apt-get install -y "linux-tools-$(uname -r)"
+      - name: Build
+        run: |
+          make clean
+          make
+      - name: Verify eBPF object can load
+        run: |
+          sudo mkdir -p /sys/fs/bpf
+          if ! mountpoint -q /sys/fs/bpf; then
+            sudo mount -t bpf bpf /sys/fs/bpf
+          fi
+          GENERIC_TOOLS_PKG="$(dpkg-query -W -f='${Depends}' linux-tools-generic | tr ',' '\n' | grep -oE 'linux-tools-[0-9][^ ]*-generic' | head -n 1)"
+          BPFTOOL_BIN="$(dpkg -L "$GENERIC_TOOLS_PKG" | grep '/bpftool' | head -n 1)"
+          test -x "$BPFTOOL_BIN"
+          echo "Using $BPFTOOL_BIN"
+          sudo "$BPFTOOL_BIN" prog load src/bpf/core.bpf.o /sys/fs/bpf/netp_ci type classifier
+          sudo rm -f /sys/fs/bpf/netp_ci

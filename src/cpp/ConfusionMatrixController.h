@@ -22,6 +22,7 @@
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
 #include "../common.h"
+#include "BpfStats.h"
 
 /*
  * ConfusionMatrixController - 混淆矩阵动态控制器
@@ -204,7 +205,7 @@ private:
     /* --------------------------------------------------------------------------
      * 从内核读取混淆矩阵
      *
-     * 注意：bpf_map_lookup_elem 返回 0 表示成功，-1 表示失败。
+     * 注意：bpf_percpu_u64_lookup_sum 返回 0 表示成功，-1 表示失败。
      * 如果读取失败，对应值会被初始化为 0。
      * -------------------------------------------------------------------------- */
     bool read_confusion_matrix(uint64_t& tp, uint64_t& fp, uint64_t& fn, uint64_t& tn) {
@@ -217,25 +218,25 @@ private:
         int ret = 0;
 
         key = STAT_DEBUG_TP;
-        if (bpf_map_lookup_elem(stats_map_fd_, &key, &tp) != 0) {
+        if (bpf_percpu_u64_lookup_sum(stats_map_fd_, &key, &tp) != 0) {
             tp = 0;
             ret = -1;
         }
 
         key = STAT_DEBUG_FP;
-        if (bpf_map_lookup_elem(stats_map_fd_, &key, &fp) != 0) {
+        if (bpf_percpu_u64_lookup_sum(stats_map_fd_, &key, &fp) != 0) {
             fp = 0;
             ret = -1;
         }
 
         key = STAT_DEBUG_FN;
-        if (bpf_map_lookup_elem(stats_map_fd_, &key, &fn) != 0) {
+        if (bpf_percpu_u64_lookup_sum(stats_map_fd_, &key, &fn) != 0) {
             fn = 0;
             ret = -1;
         }
 
         key = STAT_DEBUG_TN;
-        if (bpf_map_lookup_elem(stats_map_fd_, &key, &tn) != 0) {
+        if (bpf_percpu_u64_lookup_sum(stats_map_fd_, &key, &tn) != 0) {
             tn = 0;
             ret = -1;
         }
