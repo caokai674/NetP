@@ -1354,7 +1354,7 @@ void budget_manager_loop() {
         /* 计算重传速率 */
         __u32 stat_key = 6;
         __u64 current_retrans = 0;
-        if (bpf_map_lookup_elem(stats_map_fd, &stat_key, &current_retrans) == 0) {
+        if (bpf_percpu_u64_lookup_sum(stats_map_fd, &stat_key, &current_retrans) == 0) {
             uint64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()
             ).count();
