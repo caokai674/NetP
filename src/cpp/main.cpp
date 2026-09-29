@@ -37,7 +37,7 @@
  * 核心数据流：
  *
  *   1. 训练数据流（内核 → 用户态）：
- *      内核检测到丢包/异常 → RingBuffer → handle_event() → TinyNN.train()
+ *      内核检测到丢包/异常 → RingBuffer → enqueue_train_event()/trainer_loop() → TinyNN.train()
  *
  *   2. 权重同步流（用户态 → 内核）：
  *      TinyNN.export_weights() → bpf_map_update_elem() → weight_map
@@ -71,6 +71,7 @@
 #include <mutex>           /* 互斥锁，用于保护共享数据结构 */
 #include <chrono>          /* 高精度计时，用于 RTT 测量 */
 #include <vector>          /* 动态数组容器 */
+#include <array>           /* 固定容量 SPSC 训练队列 */
 #include <memory>          /* 智能指针，提供 std::unique_ptr 自动资源管理 */
 #include <list>            /* 双向链表容器，迭代器在插入时保持稳定 */
 #include <string>          /* 字符串类 */
@@ -136,10 +137,10 @@ static int policy_map_fd = -1;        /* 策略 Map，用于更新采样率等�
 static int stats_map_fd = -1;         /* 统计 Map，用于读取内核统计数据 */
 
 /* 训练状态 */
-static int train_count = 0;           /* 累计训练样本计数器 */
+static std::atomic<int> train_count{0}; /* 累计训练样本计数器（训练线程写，主线程读）*/
 
 /* 热身模式相关变量 */
-static bool warmup_mode = true;       /* 是否处于热身模式（收集初始样本）*/
+static std::atomic<bool> warmup_mode{true}; /* 是否处于热身模式（训练线程可切换）*/
 static int warmup_update_interval = 10; /* 热身期间权重更新频率（更频繁）*/
 
 /* 拆分后的 BPF Map 文件描述符（控制面与数据面分离设计）*/
@@ -651,7 +652,7 @@ class ReplayBuffer {
      * 精确率低（误判多）→ boost_factor < 1.0 → 减少正样本采样
      * 召回率低（漏报多）→ boost_factor > 1.0 → 增加正样本采样
      */
-    float pos_boost_factor = 1.0f;               /* 正样本采样权重因子 */
+    std::atomic<float> pos_boost_factor{1.0f};   /* 正样本采样权重因子；主线程更新，训练线程读取 */
     uint64_t last_tp = 0, last_fp = 0, last_fn = 0;  /* 上次统计快照 */
 
 public:
@@ -701,23 +702,23 @@ public:
          */
         if (precision < 0.05f) {
             /* 精确率极低：无论召回率如何，都要降低敏感度 */
-            pos_boost_factor = 0.3f;
+            pos_boost_factor.store(0.3f, std::memory_order_relaxed);
         } else if (precision < 0.20f) {
             /* 精确率低：适度降低敏感度 */
-            pos_boost_factor = (recall < 0.30f) ? 0.8f : 0.5f;
+            pos_boost_factor.store((recall < 0.30f) ? 0.8f : 0.5f, std::memory_order_relaxed);
         } else if (recall < 0.30f) {
             /* 召回率极低：提高敏感度 */
-            pos_boost_factor = 2.0f;
+            pos_boost_factor.store(2.0f, std::memory_order_relaxed);
         } else if (recall < 0.50f) {
             /* 召回率低：适度提高敏感度 */
-            pos_boost_factor = 1.5f;
+            pos_boost_factor.store(1.5f, std::memory_order_relaxed);
         } else {
             /* 相对平衡 */
-            pos_boost_factor = 1.0f;
+            pos_boost_factor.store(1.0f, std::memory_order_relaxed);
         }
     }
 
-    float get_boost_factor() const { return pos_boost_factor; }
+    float get_boost_factor() const { return pos_boost_factor.load(std::memory_order_relaxed); }
     /*
      * add - 添加样本到缓冲区
      *
@@ -794,7 +795,7 @@ public:
             float base_prob = TARGET_RATIO * (MIN_SCALE + (1.0f - MIN_SCALE) * saturation);
 
             /* 应用动态 boost 因子（基于精确率/召回率）*/
-            base_prob *= pos_boost_factor;
+            base_prob *= pos_boost_factor.load(std::memory_order_relaxed);
 
             /* 概率边界保护（boost 后仍需限制在合理范围）*/
             constexpr int MIN_PROB = 3;   // 下限：允许更低以应对严重误判
@@ -929,15 +930,84 @@ static void update_sample_rate(int new_rate) {
 
 /* finish_warmup - 完成热身，切换到正常模式 */
 static void finish_warmup() {
-    if (!warmup_mode) return;
-
-    warmup_mode = false;
+    bool expected = true;
+    if (!warmup_mode.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) return;
     update_sample_rate(DEFAULT_SAMPLE_RATE);
 
     if (g_dashboard) {
         g_dashboard->warmup_mode = false;
         g_dashboard->warmup_progress = 100;
     }
+}
+
+/*
+ * 用户态训练解耦
+ *
+ * RingBuffer poll 线程只负责复制样本到 SPSC 队列，TinyNN 训练在独立线程执行。
+ * 高/低优先级使用独立队列，训练线程始终优先排空丢包样本。
+ */
+template <size_t Capacity>
+class SpscTrainQueue {
+    static_assert(Capacity >= 2, "SPSC queue needs at least two slots");
+    std::array<struct train_sample, Capacity> slots_{};
+    std::atomic<size_t> head_{0};
+    std::atomic<size_t> tail_{0};
+
+public:
+    bool push(const struct train_sample& sample) {
+        const size_t head = head_.load(std::memory_order_relaxed);
+        const size_t next = (head + 1) % Capacity;
+        if (next == tail_.load(std::memory_order_acquire)) return false;
+        slots_[head] = sample;
+        head_.store(next, std::memory_order_release);
+        return true;
+    }
+
+    bool pop(struct train_sample& sample) {
+        const size_t tail = tail_.load(std::memory_order_relaxed);
+        if (tail == head_.load(std::memory_order_acquire)) return false;
+        sample = slots_[tail];
+        tail_.store((tail + 1) % Capacity, std::memory_order_release);
+        return true;
+    }
+
+    bool empty() const {
+        return tail_.load(std::memory_order_acquire) ==
+               head_.load(std::memory_order_acquire);
+    }
+};
+
+static SpscTrainQueue<2048> g_train_high_queue;
+static SpscTrainQueue<8192> g_train_low_queue;
+static std::atomic<uint64_t> g_train_high_dropped{0};
+static std::atomic<uint64_t> g_train_low_dropped{0};
+
+struct RingQueueContext {
+    bool high_priority;
+};
+
+static RingQueueContext g_high_queue_ctx{true};
+static RingQueueContext g_low_queue_ctx{false};
+
+static int enqueue_train_event(void *ctx, void *data, size_t data_sz) {
+    if (data_sz < sizeof(struct train_sample) || data == nullptr || ctx == nullptr) {
+        return 0;
+    }
+
+    const auto *queue_ctx = static_cast<const RingQueueContext *>(ctx);
+    const auto *sample = static_cast<const struct train_sample *>(data);
+    const bool queued = queue_ctx->high_priority
+        ? g_train_high_queue.push(*sample)
+        : g_train_low_queue.push(*sample);
+
+    if (!queued) {
+        if (queue_ctx->high_priority) {
+            g_train_high_dropped.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_train_low_dropped.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return 0;
 }
 
 /*
@@ -961,7 +1031,7 @@ static void robust_normalize(float* input) {
 }
 
 /* --------------------------------------------------------------------------
- * handle_event - RingBuffer 事件回调函数
+ * process_train_sample - 独立训练线程中的样本处理函数
  *
  * 当内核态通过 RingBuffer 发送训练样本时，此函数被调用。
  * 这是用户态训练的核心入口，负责：
@@ -979,8 +1049,7 @@ static void robust_normalize(float* input) {
  *   0  - 成功处理
  *   <0 - 处理失败，停止轮询
  * -------------------------------------------------------------------------- */
-static int handle_event(void *ctx, void *data, size_t data_sz) {
-    const struct train_sample *s = (const struct train_sample *)data;
+static int process_train_sample(const struct train_sample *s) {
 
     /*
      * 快速路径样本的特殊处理
@@ -1056,7 +1125,7 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
     /* 更新 Dashboard 热身进度 */
     if (g_dashboard) {
         if (warmup_mode) {
-            int progress = (train_count * 100) / WARMUP_TARGET_SAMPLES;
+            int progress = (train_count.load(std::memory_order_relaxed) * 100) / WARMUP_TARGET_SAMPLES;
             if (progress > 100) progress = 100;
             g_dashboard->warmup_progress = progress;
         }
@@ -1183,10 +1252,10 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
                 }
 
                 nn_engine->learning_rate = original_lr;
-                train_count++;
+                int current_train_count = train_count.fetch_add(1, std::memory_order_relaxed) + 1;
 
                 if (g_dashboard) {
-                    g_dashboard->train_count = train_count;
+                    g_dashboard->train_count = current_train_count;
                 }
             } else {
                 if (g_dashboard) {
@@ -1221,17 +1290,21 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
         }
 
         /* 样本计数（非训练步数，用于控制权重同步频率）*/
-        train_count++;
+        int current_train_count = train_count.fetch_add(1, std::memory_order_relaxed) + 1;
 
         if (g_dashboard) {
-            g_dashboard->train_count = train_count;
+            g_dashboard->train_count = current_train_count;
         }
     }
 
     /* 步骤4: 定期更新内核权重 */
-    int update_interval = warmup_mode ? warmup_update_interval : 50;
+    const int current_train_count = train_count.load(std::memory_order_relaxed);
+    const bool in_warmup = warmup_mode.load(std::memory_order_acquire);
+    int update_interval = in_warmup ? warmup_update_interval : 50;
 
-    if (train_count % update_interval == 0 && weight_map_fd >= 0) {
+    if (current_train_count > 0 &&
+        current_train_count % update_interval == 0 &&
+        weight_map_fd >= 0) {
         struct model_weights w_kernel;
         nn_engine->export_weights(&w_kernel);
 
@@ -1240,11 +1313,25 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
     }
 
     /* 步骤5: 检查热身是否完成 */
-    if (warmup_mode && train_count >= WARMUP_TARGET_SAMPLES) {
+    if (in_warmup && current_train_count >= WARMUP_TARGET_SAMPLES) {
         finish_warmup();
     }
 
     return 0;
+}
+
+static void trainer_loop() {
+    struct train_sample sample{};
+
+    while (running.load(std::memory_order_acquire) ||
+           !g_train_high_queue.empty() ||
+           !g_train_low_queue.empty()) {
+        if (g_train_high_queue.pop(sample) || g_train_low_queue.pop(sample)) {
+            process_train_sample(&sample);
+            continue;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
 }
 
 /* print_stats - 打印统计信息 */
@@ -1438,8 +1525,8 @@ int main(int argc, char *argv[]) {
     if (weights_loaded) {
         std::cout << "[+] Loaded weights from " << WEIGHT_FILE_PATH << std::endl;
         /* 权重已加载，跳过热身模式 */
-        warmup_mode = false;
-        train_count = WARMUP_TARGET_SAMPLES;  /* 标记热身已完成 */
+        warmup_mode.store(false, std::memory_order_release);
+        train_count.store(WARMUP_TARGET_SAMPLES, std::memory_order_relaxed);  /* 标记热身已完成 */
     } else {
         Dashboard::print_init_step("No saved weights found, using Xavier initialization");
     }
@@ -1662,14 +1749,14 @@ int main(int argc, char *argv[]) {
      *   - rb_high：高优先级通道，丢包样本专用
      *   - rb_low： 低优先级通道，其他样本
      */
-    struct ring_buffer *rb = ring_buffer__new(rb_high_fd, handle_event, NULL, NULL);
+    struct ring_buffer *rb = ring_buffer__new(rb_high_fd, enqueue_train_event, &g_high_queue_ctx, NULL);
     if (!rb) {
         Dashboard::print_error("Failed to create ring buffer for high priority channel");
         bpf_object__close(obj);
         return 1;
     }
 
-    if (ring_buffer__add(rb, rb_low_fd, handle_event, NULL) < 0) {
+    if (ring_buffer__add(rb, rb_low_fd, enqueue_train_event, &g_low_queue_ctx) < 0) {
         Dashboard::print_error("Failed to add low priority channel to ring buffer");
         ring_buffer__free(rb);
         bpf_object__close(obj);
@@ -1710,8 +1797,9 @@ int main(int argc, char *argv[]) {
     /* 创建并启动 Dashboard（在所有初始化消息之后）*/
     g_dashboard = std::make_unique<Dashboard>(ifname, stats_map_fd);
     g_dashboard->set_mode(output_mode);
-    g_dashboard->warmup_mode = warmup_mode;
-    g_dashboard->warmup_progress = warmup_mode ? 0 : 100;
+    const bool initial_warmup = warmup_mode.load(std::memory_order_acquire);
+    g_dashboard->warmup_mode = initial_warmup;
+    g_dashboard->warmup_progress = initial_warmup ? 0 : 100;
     if (g_debug_mode) {
         g_dashboard->enable_debug();
     }
@@ -1719,6 +1807,9 @@ int main(int argc, char *argv[]) {
         g_dashboard->enable_experiment_mode();
     }
     g_dashboard->start();
+
+    std::thread trainer_thread(trainer_loop);
+    Dashboard::print_init_step("Async trainer started");
 
     /* 创建 CSV 日志文件 */
     {
@@ -1872,15 +1963,16 @@ int main(int argc, char *argv[]) {
 
                 /* 计算训练速率 */
                 static int last_train = 0;
-                int train_rate = train_count - last_train;
-                last_train = train_count;
+                int current_train_count = train_count.load(std::memory_order_relaxed);
+                int train_rate = current_train_count - last_train;
+                last_train = current_train_count;
 
                 /* 写入 CSV 行 */
                 g_csv_file << now_ns / 1000000000 << ","
                            << packets << "," << tcp_flows << "," << udp_flows << ","
                            << predicted << "," << high_risk << "," << qos << "," << loss << "," << clones << "," << blocked << ","
                            << rtt_ms << "," << tp_mbps << ","
-                           << train_count << "," << train_rate << ","
+                           << current_train_count << "," << train_rate << ","
                            << fast_pct << "," << gating_f << "," << gating_s << ","
                            << tp_val << "," << fp_val << "," << tn_val << "," << fn_val << ","
                            << prec << "," << recall << "," << f1 << "\n";
@@ -1909,6 +2001,8 @@ int main(int argc, char *argv[]) {
     }
 
     /* 阶段9: 清理和退出 */
+    trainer_thread.join();
+
     if (g_dashboard) {
         g_dashboard->stop();
     }
@@ -1916,13 +2010,13 @@ int main(int argc, char *argv[]) {
     std::cout << "\n\nShutting down..." << std::endl;
 
     /* 保存权重到文件（仅在预热完成后才持久化，避免下次启动跳过预热）*/
-    if (nn_engine && !warmup_mode) {
+    if (nn_engine && !warmup_mode.load(std::memory_order_acquire)) {
         if (nn_engine->save_to_file(WEIGHT_FILE_PATH)) {
             std::cout << "Weights saved to " << WEIGHT_FILE_PATH << std::endl;
         } else {
             std::cerr << "Warning: Failed to save weights to " << WEIGHT_FILE_PATH << std::endl;
         }
-    } else if (warmup_mode) {
+    } else if (warmup_mode.load(std::memory_order_acquire)) {
         std::cout << "Warmup incomplete, weights not saved." << std::endl;
     }
 
@@ -1947,7 +2041,7 @@ int main(int argc, char *argv[]) {
     /* unique_ptr 会自动释放资源，无需手动 delete */
 
     std::cout << "NetPredictor stopped. Total training samples: "
-              << train_count << std::endl;
+              << train_count.load(std::memory_order_relaxed) << std::endl;
 
     return 0;
 }
@@ -1979,6 +2073,7 @@ int main(int argc, char *argv[]) {
  *
  * 数据流：
  *
- *   [内核] --RingBuffer--> [handle_event] --训练--> [nn_engine]
- *                                          --权重更新--> [weight_map] --> [内核]
+ *   [内核] --RingBuffer--> [SPSC high/low queues] --> [trainer_thread]
+ *                                                    --训练--> [nn_engine]
+ *                                                    --权重更新--> [weight_map] --> [内核]
  */
