@@ -156,6 +156,8 @@ static int clone_budget_percpu_fd = -1;           /* Per-CPU 克隆配额 Map */
 static std::atomic<uint64_t> global_retrans_count{0};  /* 全局重传计数 */
 static std::atomic<uint64_t> last_retrans_check_ts{0}; /* 上次检查时间戳 */
 static std::atomic<uint64_t> gating_miss_count{0};     /* 门控误判计数 */
+static std::atomic<bool> g_ingestion_done{false};       /* RingBuffer 主循环已停止 */
+static std::mutex g_adaptive_gating_mutex;              /* 保护跨线程 AdaptiveGating 状态 */
 
 /* Dashboard 仪表盘实例 */
 static std::unique_ptr<Dashboard> g_dashboard;
@@ -1068,6 +1070,7 @@ static int process_train_sample(const struct train_sample *s) {
 
             bool should_train = false;
             if (g_adaptive_gating) {
+                std::lock_guard<std::mutex> lock(g_adaptive_gating_mutex);
                 should_train = g_adaptive_gating->process_gating_miss(s->flow, now_ns);
             }
 
@@ -1124,7 +1127,7 @@ static int process_train_sample(const struct train_sample *s) {
 
     /* 更新 Dashboard 热身进度 */
     if (g_dashboard) {
-        if (warmup_mode) {
+        if (warmup_mode.load(std::memory_order_acquire)) {
             int progress = (train_count.load(std::memory_order_relaxed) * 100) / WARMUP_TARGET_SAMPLES;
             if (progress > 100) progress = 100;
             g_dashboard->warmup_progress = progress;
@@ -1323,7 +1326,7 @@ static int process_train_sample(const struct train_sample *s) {
 static void trainer_loop() {
     struct train_sample sample{};
 
-    while (running.load(std::memory_order_acquire) ||
+    while (!g_ingestion_done.load(std::memory_order_acquire) ||
            !g_train_high_queue.empty() ||
            !g_train_low_queue.empty()) {
         if (g_train_high_queue.pop(sample) || g_train_low_queue.pop(sample)) {
@@ -1868,16 +1871,19 @@ int main(int argc, char *argv[]) {
             key = 6;
             bpf_percpu_u64_lookup_sum(stats_map_fd, &key, &real_loss);
 
-            g_adaptive_gating->update_kernel_stats(now_ns, gating_slow, total_packets, real_loss);
+            {
+                std::lock_guard<std::mutex> lock(g_adaptive_gating_mutex);
+                g_adaptive_gating->update_kernel_stats(now_ns, gating_slow, total_packets, real_loss);
 
-            /* 更新 Dashboard 显示 */
-            if (g_dashboard) {
-                g_dashboard->adaptive_threshold = g_adaptive_gating->current_threshold();
-                g_dashboard->adaptive_phase = static_cast<int>(g_adaptive_gating->phase());
-                g_dashboard->adaptive_miss_rate_pct = static_cast<int>(g_adaptive_gating->current_miss_rate() * 10000);
-                auto [low, high] = g_adaptive_gating->target_range();
-                g_dashboard->adaptive_target_low_pct = static_cast<int>(low * 10000);
-                g_dashboard->adaptive_target_high_pct = static_cast<int>(high * 10000);
+                /* 更新 Dashboard 显示 */
+                if (g_dashboard) {
+                    g_dashboard->adaptive_threshold = g_adaptive_gating->current_threshold();
+                    g_dashboard->adaptive_phase = static_cast<int>(g_adaptive_gating->phase());
+                    g_dashboard->adaptive_miss_rate_pct = static_cast<int>(g_adaptive_gating->current_miss_rate() * 10000);
+                    auto [low, high] = g_adaptive_gating->target_range();
+                    g_dashboard->adaptive_target_low_pct = static_cast<int>(low * 10000);
+                    g_dashboard->adaptive_target_high_pct = static_cast<int>(high * 10000);
+                }
             }
 
             /*
@@ -2001,6 +2007,7 @@ int main(int argc, char *argv[]) {
     }
 
     /* 阶段9: 清理和退出 */
+    g_ingestion_done.store(true, std::memory_order_release);
     trainer_thread.join();
 
     if (g_dashboard) {
