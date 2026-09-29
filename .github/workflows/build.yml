@@ -30,9 +30,7 @@ jobs:
             sudo mount -t bpf bpf /sys/fs/bpf
           fi
           GENERIC_TOOLS_PKG="$(dpkg-query -W -f='${Depends}' linux-tools-generic | tr ',' '\n' | grep -oE 'linux-tools-[0-9][^ ]*-generic' | head -n 1)"
-          BPFTOOL_BIN="$(dpkg -L "$GENERIC_TOOLS_PKG" | grep '/bpftool
-          sudo rm -f /sys/fs/bpf/netp_ci
- | head -n 1)"
+          BPFTOOL_BIN="$(dpkg -L "$GENERIC_TOOLS_PKG" | grep '/bpftool' | head -n 1)"
           test -x "$BPFTOOL_BIN"
           echo "Using $BPFTOOL_BIN"
           sudo "$BPFTOOL_BIN" prog load src/bpf/core.bpf.o /sys/fs/bpf/netp_ci type classifier
