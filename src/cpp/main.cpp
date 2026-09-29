@@ -136,6 +136,7 @@ static const char* WEIGHT_FILE_PATH = "/var/netpredictor/weights.bin";
 /* BPF Map 文件描述符（-1 表示未初始化）*/
 static int weight_map_fd = -1;        /* 双槽权重 Map */
 static int model_state_map_fd = -1;   /* 活跃权重槽位 / generation */
+static int model_epoch_map_fd = -1;   /* 每槽 seqlock/epoch */
 static int policy_map_fd = -1;        /* 策略 Map，用于更新采样率等配置 */
 static int stats_map_fd = -1;         /* 统计 Map，用于读取内核统计数据 */
 
@@ -1610,6 +1611,7 @@ int main(int argc, char *argv[]) {
     struct bpf_map *policy_map = bpf_object__find_map_by_name(obj, "policy_map");
     struct bpf_map *weight_map = bpf_object__find_map_by_name(obj, "weight_map");
     struct bpf_map *model_state_map = bpf_object__find_map_by_name(obj, "model_state_map");
+    struct bpf_map *model_epoch_map = bpf_object__find_map_by_name(obj, "model_epoch_map");
     struct bpf_map *rb_high_map = bpf_object__find_map_by_name(obj, "rb_high");
     struct bpf_map *rb_low_map = bpf_object__find_map_by_name(obj, "rb_low");
     struct bpf_map *stats_map = bpf_object__find_map_by_name(obj, "stats_map");
@@ -1621,9 +1623,9 @@ int main(int argc, char *argv[]) {
     struct bpf_map *budget_status_map = bpf_object__find_map_by_name(obj, "budget_status_map");
     struct bpf_map *dynamic_ctrl_map = bpf_object__find_map_by_name(obj, "dynamic_ctrl_map");
 
-    if (!policy_map || !weight_map || !model_state_map || !rb_high_map || !rb_low_map || !stats_map ||
-        !clone_budget_map || !probe_map || !report_map || !budget_config_map || !budget_status_map ||
-        !dynamic_ctrl_map) {
+    if (!policy_map || !weight_map || !model_state_map || !model_epoch_map ||
+        !rb_high_map || !rb_low_map || !stats_map || !clone_budget_map || !probe_map ||
+        !report_map || !budget_config_map || !budget_status_map || !dynamic_ctrl_map) {
         Dashboard::print_error("Failed to find BPF maps");
         bpf_object__close(obj);
         return 1;
@@ -1633,6 +1635,7 @@ int main(int argc, char *argv[]) {
     policy_map_fd = bpf_map__fd(policy_map);
     weight_map_fd = bpf_map__fd(weight_map);
     model_state_map_fd = bpf_map__fd(model_state_map);
+    model_epoch_map_fd = bpf_map__fd(model_epoch_map);
     stats_map_fd = bpf_map__fd(stats_map);
     clone_budget_percpu_fd = bpf_map__fd(clone_budget_map);
     probe_map_fd = bpf_map__fd(probe_map);
@@ -1682,8 +1685,8 @@ int main(int argc, char *argv[]) {
     struct model_weights w_init;
     nn_engine->export_weights(&w_init);
 
-    g_model_publisher =
-        std::make_unique<ModelPublisher>(weight_map_fd, model_state_map_fd);
+    g_model_publisher = std::make_unique<ModelPublisher>(
+        weight_map_fd, model_state_map_fd, model_epoch_map_fd);
     if (!g_model_publisher->initialize(w_init)) {
         Dashboard::print_error("Failed to initialize double-buffer model weights");
         bpf_object__close(obj);
