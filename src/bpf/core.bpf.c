@@ -157,10 +157,10 @@ struct {
  * Map 4: 统计计数器表
  *
  * 记录系统运行时的各项统计指标，用于性能监控和调试。
- * 使用原子操作 __sync_fetch_and_add 保证多核环境下的计数准确性。
+ * 使用 PERCPU_ARRAY 让每个 CPU 更新自己的计数槽，消除共享 cache line 争用。
  */
 struct {
-    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, STAT_MAP_MAX_ENTRIES);
     __type(key, u32);
     __type(value, u64);
@@ -434,7 +434,7 @@ static __always_inline int sigmoid_approx(int x) {
  */
 static __always_inline void update_stat(u32 idx) {
     u64 *val = bpf_map_lookup_elem(&stats_map, &idx);
-    if (val) __sync_fetch_and_add(val, 1);
+    if (val) (*val)++;
 }
 
 /*
@@ -486,7 +486,7 @@ static __always_inline int get_dynamic_sample_boost(void) {
  */
 static __always_inline void update_stat_n(u32 idx, u64 n) {
     u64 *val = bpf_map_lookup_elem(&stats_map, &idx);
-    if (val) __sync_fetch_and_add(val, n);
+    if (val) *val += n;
 }
 
 /*
