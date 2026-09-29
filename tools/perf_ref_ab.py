@@ -74,8 +74,19 @@ def require_commands(names):
         raise SystemExit("missing commands: " + ", ".join(missing))
 
 
+def git_command(root: Path, *args: str):
+    return [
+        "git",
+        "-c",
+        f"safe.directory={root}",
+        "-C",
+        str(root),
+        *args,
+    ]
+
+
 def git_output(root: Path, *args: str) -> str:
-    return run(["git", "-C", str(root), *args], capture=True).stdout.strip()
+    return run(git_command(root, *args), capture=True).stdout.strip()
 
 
 def resolve_ref(root: Path, ref: str) -> str:
@@ -249,7 +260,7 @@ class Benchmark:
 
     def setup(self):
         require_root()
-        require_commands(["git", "make", "iperf3", "perf", "ss"])
+        require_commands(["git", "make", "iperf3", "perf", "ss", "ip", "pgrep"])
 
         self.runs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -297,7 +308,7 @@ class Benchmark:
         self._restore_original_weights()
         for wt in reversed(self.worktrees_created):
             run(
-                ["git", "-C", str(self.root), "worktree", "remove", "--force", str(wt)],
+                git_command(self.root, "worktree", "remove", "--force", str(wt)),
                 check=False,
                 capture=True,
             )
@@ -306,7 +317,7 @@ class Benchmark:
         if path.exists():
             shutil.rmtree(path)
         run(
-            ["git", "-C", str(self.root), "worktree", "add", "--detach", str(path), sha],
+            git_command(self.root, "worktree", "add", "--detach", str(path), sha),
             capture=True,
         )
         self.worktrees_created.append(path)
