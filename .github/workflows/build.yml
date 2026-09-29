@@ -29,5 +29,5 @@ jobs:
           if ! mountpoint -q /sys/fs/bpf; then
             sudo mount -t bpf bpf /sys/fs/bpf
           fi
-          sudo bpftool prog load src/bpf/core.bpf.o /sys/fs/bpf/netp_ci type classifier
+          sudo "/usr/lib/linux-tools/$(uname -r)/bpftool" prog load src/bpf/core.bpf.o /sys/fs/bpf/netp_ci type classifier
           sudo rm -f /sys/fs/bpf/netp_ci
