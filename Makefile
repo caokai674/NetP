@@ -24,7 +24,8 @@ USER_HEADERS := src/common.h \
                 src/cpp/Dashboard.h \
                 src/cpp/AdaptiveGating.h \
                 src/cpp/ConfusionMatrixController.h \
-                src/cpp/BpfStats.h
+                src/cpp/BpfStats.h \
+                src/cpp/ModelPublisher.h
 
 .PHONY: all clean vmlinux help run
 
