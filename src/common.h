@@ -491,6 +491,20 @@ struct model_weights {
     short b2[OUTPUT_DIM];              /* 输出层偏置 [1] */
 };
 
+/*
+ * 模型发布状态
+ *
+ * weight_map 使用两个槽位。用户态先完整写入非活跃槽，再更新本结构，
+ * 让内核在一次推理中只读取某一代完整权重。generation 便于调试和观测，
+ * active_slot 只能取 0 或 1。
+ */
+#define MODEL_WEIGHT_SLOTS 2
+
+struct model_publish_state {
+    unsigned int active_slot;
+    unsigned int generation;
+};
+
 /* --------------------------------------------------------------------------
  * 第十四部分：训练样本结构
  *
