@@ -17,6 +17,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -147,6 +148,55 @@ def parse_perf(path: Path):
     return out
 
 
+def validate_perf(path: Path):
+    if not path.exists():
+        raise ValueError(f"perf output missing: {path}")
+    raw = path.read_text(errors="replace")
+    lowered = raw.lower()
+    invalid_markers = ("<not supported>", "<not counted>", "<not available>")
+    if any(marker in lowered for marker in invalid_markers):
+        raise ValueError("perf reported unavailable counters")
+    perf = parse_perf(path)
+    missing = [
+        event for event in PERF_EVENTS
+        if event not in perf or not math.isfinite(perf[event])
+    ]
+    if missing:
+        raise ValueError("perf counters missing: " + ", ".join(missing))
+    return perf
+
+
+def perf_iperf_command(target: str, duration: int, parallel: int, perf_path: Path):
+    return [
+        "perf", "stat", "-a", "-x", ";",
+        "-e", ",".join(PERF_EVENTS),
+        "-o", str(perf_path),
+        "--",
+        "iperf3", "-c", target,
+        "-t", str(duration),
+        "-P", str(parallel),
+        "-J",
+    ]
+
+
+def sha256_file(path: Path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse_training_samples(path: Path):
+    if not path.exists():
+        return None
+    matches = re.findall(
+        r"Total training samples:\s*(\d+)",
+        path.read_text(errors="replace"),
+    )
+    return int(matches[-1]) if matches else None
+
+
 def parse_iperf(path: Path):
     data = json.loads(path.read_text())
     end = data.get("end", {})
@@ -251,6 +301,7 @@ class Benchmark:
         self.original_weight_backup = self.save_dir / "original_weights.bin"
         self.original_weight_existed = False
         self.run_weight_snapshot = Path(args.weights).resolve() if args.weights else None
+        self.run_weight_sha256 = ""
         self.baseline_sha = ""
         self.candidate_sha = ""
         self.base_wt = self.save_dir / "worktree_baseline"
@@ -270,6 +321,12 @@ class Benchmark:
         if self.run_weight_snapshot and not self.run_weight_snapshot.is_file():
             raise SystemExit(f"weight snapshot not found: {self.run_weight_snapshot}")
 
+        if not self.run_weight_snapshot and not self.weight_file.is_file():
+            raise SystemExit(
+                "a fixed model snapshot is required for reproducible A/B; "
+                "provide --weights or create /var/netpredictor/weights.bin"
+            )
+
         existing = run(["pgrep", "-x", "netpredictor"], capture=True, check=False)
         if existing.returncode == 0:
             raise SystemExit(
@@ -284,6 +341,13 @@ class Benchmark:
         if self.weight_file.exists():
             self.original_weight_existed = True
             shutil.copy2(self.weight_file, self.original_weight_backup)
+
+        snapshot_path = (
+            self.run_weight_snapshot
+            if self.run_weight_snapshot
+            else self.original_weight_backup
+        )
+        self.run_weight_sha256 = sha256_file(snapshot_path)
 
         self._add_worktree(self.base_wt, self.baseline_sha)
         self._add_worktree(self.cand_wt, self.candidate_sha)
@@ -363,7 +427,9 @@ class Benchmark:
             f"candidate_sha={self.candidate_sha}",
             f"cpu_count={os.cpu_count()}",
             f"perf_event_paranoid={paranoid_path.read_text().strip() if paranoid_path.exists() else 'unknown'}",
-            f"weights_source={self.run_weight_snapshot if self.run_weight_snapshot else ('existing' if self.original_weight_existed else 'none')}",
+            f"weights_source={self.run_weight_snapshot if self.run_weight_snapshot else 'existing'}",
+            f"weights_sha256={self.run_weight_sha256}",
+            "benchmark_semantics=end-to-end adaptive system from identical initial model snapshot",
             "",
             "[cpu]",
         ]
@@ -415,37 +481,62 @@ class Benchmark:
         except OSError:
             pass
 
-    def run_case(self, label, wt, sha, round_no, order):
-        self._restore_run_weights()
-        prefix = self.runs_dir / f"r{round_no:02d}_{order}_{label}"
-        print(f"[perf-ab] round={round_no} order={order} case={label} sha={sha[:12]}")
-
-        np_log_path = Path(str(prefix) + ".netpredictor.log")
-        np_log = np_log_path.open("w")
+    def _start_netpredictor(self, label, wt, log_path):
+        log = log_path.open("w")
         self.active_np = subprocess.Popen(
             ["./netpredictor", self.args.interface, "--silent"],
             cwd=wt,
-            stdout=np_log,
+            stdout=log,
             stderr=subprocess.STDOUT,
             text=True,
         )
         time.sleep(2)
         if self.active_np.poll() is not None:
-            np_log.close()
+            log.close()
             raise SystemExit(
                 f"{label} netpredictor failed to start:\n"
-                + np_log_path.read_text(errors="replace")
+                + log_path.read_text(errors="replace")
+            )
+        return log
+
+    def run_case(self, label, wt, sha, round_no, order):
+        prefix = self.runs_dir / f"r{round_no:02d}_{order}_{label}"
+        print(f"[perf-ab] round={round_no} order={order} case={label} sha={sha[:12]}")
+
+        # Warmup is intentionally isolated from the measured process.  It warms
+        # caches/network state, then the process is stopped and the canonical
+        # model snapshot is restored before the measured process starts.
+        if self.args.warmup > 0:
+            self._restore_run_weights()
+            warmup_log_path = Path(str(prefix) + ".warmup.netpredictor.log")
+            warmup_log = self._start_netpredictor(label, wt, warmup_log_path)
+            try:
+                warmup = run(
+                    [
+                        "iperf3", "-c", self.args.target,
+                        "-t", str(self.args.warmup),
+                        "-P", str(self.args.parallel),
+                    ],
+                    capture=True,
+                    check=False,
+                )
+            finally:
+                stop_process(self.active_np)
+                self.active_np = None
+                warmup_log.close()
+            if warmup.returncode != 0:
+                raise SystemExit(f"iperf3 warmup failed for {label}: {warmup.stderr}")
+
+        self._restore_run_weights()
+        initial_weights_sha256 = sha256_file(self.weight_file)
+        if initial_weights_sha256 != self.run_weight_sha256:
+            raise SystemExit(
+                f"model snapshot restore mismatch for {label}: "
+                f"{initial_weights_sha256} != {self.run_weight_sha256}"
             )
 
-        if self.args.warmup > 0:
-            run(
-                [
-                    "iperf3", "-c", self.args.target,
-                    "-t", str(self.args.warmup),
-                    "-P", str(self.args.parallel),
-                ],
-                capture=True,
-            )
+        np_log_path = Path(str(prefix) + ".netpredictor.log")
+        np_log = self._start_netpredictor(label, wt, np_log_path)
 
         target_ip = socket.gethostbyname(self.args.target)
         rtt_path = Path(str(prefix) + ".rtt_ms")
@@ -458,33 +549,26 @@ class Benchmark:
         clk_tck = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
 
         perf_path = Path(str(prefix) + ".perf.stat")
-        perf_proc = subprocess.Popen(
-            [
-                "perf", "stat", "-a", "-x", ";",
-                "-e", ",".join(PERF_EVENTS),
-                "-o", str(perf_path),
-                "--", "sleep", str(self.args.duration),
-            ]
-        )
-        sampler.start()
-
         iperf_path = Path(str(prefix) + ".iperf.json")
+        perf_stderr_path = Path(str(prefix) + ".perf.stderr")
+
+        sampler.start()
         t0_ns = time.monotonic_ns()
         with iperf_path.open("w") as f:
-            iperf = run(
-                [
-                    "iperf3", "-c", self.args.target,
-                    "-t", str(self.args.duration),
-                    "-P", str(self.args.parallel),
-                    "-J",
-                ],
+            perf_proc = subprocess.Popen(
+                perf_iperf_command(
+                    self.args.target,
+                    self.args.duration,
+                    self.args.parallel,
+                    perf_path,
+                ),
                 stdout=f,
                 stderr=subprocess.PIPE,
-                check=False,
+                text=True,
             )
+            _, perf_stderr = perf_proc.communicate()
         t1_ns = time.monotonic_ns()
-
-        perf_proc.wait()
+        perf_stderr_path.write_text(perf_stderr or "")
         sampler.stop()
 
         ticks1 = proc_ticks(self.active_np.pid)
@@ -496,11 +580,27 @@ class Benchmark:
         self.active_np = None
         np_log.close()
 
-        if iperf.returncode != 0:
-            raise SystemExit(f"iperf3 failed for {label}: {iperf.stderr}")
+        training_samples_total = parse_training_samples(np_log_path)
+        post_run_weights_sha256 = (
+            sha256_file(self.weight_file) if self.weight_file.is_file() else None
+        )
 
-        throughput_mbps, retransmits = parse_iperf(iperf_path)
-        perf = parse_perf(perf_path)
+        if perf_proc.returncode != 0:
+            raise SystemExit(
+                f"perf/iperf3 failed for {label} with rc={perf_proc.returncode}: "
+                f"{perf_stderr.strip()}"
+            )
+
+        try:
+            perf = validate_perf(perf_path)
+        except ValueError as exc:
+            raise SystemExit(f"invalid perf counters for {label}: {exc}") from exc
+
+        try:
+            throughput_mbps, retransmits = parse_iperf(iperf_path)
+        except (json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
+            raise SystemExit(f"invalid iperf3 JSON for {label}: {exc}") from exc
+
         elapsed = max((t1_ns - t0_ns) / 1e9, 1e-9)
         tx_packets = txp1 - txp0
         tx_bytes = txb1 - txb0
@@ -516,6 +616,9 @@ class Benchmark:
             "order": order,
             "duration_s": self.args.duration,
             "elapsed_s": elapsed,
+            "initial_weights_sha256": initial_weights_sha256,
+            "post_run_weights_sha256": post_run_weights_sha256,
+            "training_samples_total": training_samples_total,
             "throughput_mbps": throughput_mbps,
             "retransmits": retransmits,
             "tx_packets": tx_packets,
@@ -526,18 +629,16 @@ class Benchmark:
                 if cpu_total_delta > 0 else None
             ),
             "netpredictor_userspace_cpu_pct": np_cpu_s * 100.0 / elapsed,
-            "cycles": perf.get("cycles"),
-            "instructions": perf.get("instructions"),
-            "cache_misses": perf.get("cache-misses"),
-            "context_switches": perf.get("context-switches"),
-            "cpu_migrations": perf.get("cpu-migrations"),
+            "cycles": perf["cycles"],
+            "instructions": perf["instructions"],
+            "cache_misses": perf["cache-misses"],
+            "context_switches": perf["context-switches"],
+            "cpu_migrations": perf["cpu-migrations"],
             "cycles_per_tx_packet": (
-                perf["cycles"] / tx_packets
-                if "cycles" in perf and tx_packets > 0 else None
+                perf["cycles"] / tx_packets if tx_packets > 0 else None
             ),
             "instructions_per_tx_packet": (
-                perf["instructions"] / tx_packets
-                if "instructions" in perf and tx_packets > 0 else None
+                perf["instructions"] / tx_packets if tx_packets > 0 else None
             ),
             "rtt_samples": len(sampler.samples),
             "rtt_p50_ms": percentile(sampler.samples, 0.50),
