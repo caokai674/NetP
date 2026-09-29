@@ -29,8 +29,11 @@ jobs:
           if ! mountpoint -q /sys/fs/bpf; then
             sudo mount -t bpf bpf /sys/fs/bpf
           fi
-          BPFTOOL_BIN="$(find /usr/lib/linux-tools -type f -name bpftool -perm -111 | sort -V | tail -n 1)"
-          test -n "$BPFTOOL_BIN"
+          GENERIC_TOOLS_PKG="$(dpkg-query -W -f='${Depends}' linux-tools-generic | tr ',' '\n' | grep -oE 'linux-tools-[0-9][^ ]*-generic' | head -n 1)"
+          BPFTOOL_BIN="$(dpkg -L "$GENERIC_TOOLS_PKG" | grep '/bpftool
+          sudo rm -f /sys/fs/bpf/netp_ci
+ | head -n 1)"
+          test -x "$BPFTOOL_BIN"
           echo "Using $BPFTOOL_BIN"
           sudo "$BPFTOOL_BIN" prog load src/bpf/core.bpf.o /sys/fs/bpf/netp_ci type classifier
           sudo rm -f /sys/fs/bpf/netp_ci
