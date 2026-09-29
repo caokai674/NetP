@@ -22,3 +22,11 @@ jobs:
         run: |
           make clean
           make
+      - name: Verify eBPF object can load
+        run: |
+          sudo mkdir -p /sys/fs/bpf
+          if ! mountpoint -q /sys/fs/bpf; then
+            sudo mount -t bpf bpf /sys/fs/bpf
+          fi
+          sudo bpftool prog load src/bpf/core.bpf.o /sys/fs/bpf/netp_ci type classifier
+          sudo rm -f /sys/fs/bpf/netp_ci
