@@ -479,7 +479,8 @@ sudo ./netpredictor <网卡名> # 使用--debug参数开启debug模式
                     │  正常期: interval = 50             │
                     │                                     │
                     │  nn_engine->export_weights()       │
-                    │  bpf_map_update_elem(weight_map)   │
+                    │  写入 weight_map 非活跃槽          │
+                    │  model_state_map 切换 active slot  │
                     └─────────────────┬───────────────────┘
                                       │
                                       ▼
@@ -906,11 +907,12 @@ sudo ./netpredictor <网卡名> # 使用--debug参数开启debug模式
 │  │       Map 名称      │       类型        │               用途                      │ │
 │  ├────────────────────┼───────────────────┼────────────────────────────────────────┤ │
 │  │ policy_map         │ ARRAY             │ 策略配置（用户态写，内核态读）          │ │
-│  │ weight_map         │ ARRAY             │ 神经网络权重（用户态写，内核态读）       │ │
-│  │ flow_map           │ HASH              │ 每流状态（内核态读写）                  │ │
+│  │ weight_map         │ ARRAY(2 slots)    │ 双缓冲神经网络权重                      │ │
+│  │ model_state_map    │ ARRAY             │ active slot + model generation          │ │
+│  │ flow_map           │ LRU_HASH          │ 每流状态（内核态读写，自动淘汰）         │ │
 │  │ rb_high            │ RINGBUF           │ 高优先级训练样本（内核态写，用户态读）   │ │
 │  │ rb_low             │ RINGBUF           │ 低优先级训练样本（内核态写，用户态读）   │ │
-│  │ stats_map          │ ARRAY             │ 统计计数器（内核态写，用户态读）        │ │
+│  │ stats_map          │ PERCPU_ARRAY      │ 无共享原子争用的统计计数器              │ │
 │  │ probe_map          │ ARRAY             │ 探测结果（用户态写，内核态读）          │ │
 │  │ budget_config_map  │ ARRAY             │ 预算配置（用户态写，内核态读）          │ │
 │  │ budget_status_map  │ ARRAY             │ 预算状态（内核态写，用户态读）          │ │
