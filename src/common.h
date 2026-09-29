@@ -496,7 +496,8 @@ struct model_weights {
  *
  * weight_map 使用两个槽位。用户态先完整写入非活跃槽，再更新本结构，
  * 让内核在一次推理中只读取某一代完整权重。generation 便于调试和观测，
- * active_slot 只能取 0 或 1。
+ * active_slot 只能取 0 或 1。generation 使用偶数表示已完整发布的代；
+ * 奇数 epoch 只存在于 model_epoch_map，表示该槽正在被用户态覆盖。
  */
 #define MODEL_WEIGHT_SLOTS 2
 
