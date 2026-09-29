@@ -182,7 +182,7 @@ struct {
  *   - TCP 重传计数器快照
  */
 struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 4096);
     __type(key, struct flow_key);
     __type(value, struct flow_ctx);
@@ -840,29 +840,6 @@ int net_predictor(struct __sk_buff *skb) {
     update_stat(STAT_FULL_PATH_COUNT);
     update_stat(STAT_PACKETS);
 
-    /* 获取策略配置和模型权重 */
-    struct control_policy *p = bpf_map_lookup_elem(&policy_map, &zero);
-    struct model_weights *w = bpf_map_lookup_elem(&weight_map, &zero);
-    if (!p || !w) return TC_ACT_OK;
-
-    /* 获取动态决策阈值（基于混淆矩阵动态调整）*/
-    int dynamic_dead_zone = get_dynamic_dead_zone();
-
-    /* 处理默认值 */
-    int action_mode = p->action_mode;
-    int threshold = p->threshold_high;
-    int ai_enabled = p->enable_ai;
-
-    if (action_mode == 0 && threshold == 0 && ai_enabled == 0) {
-        action_mode = DEFAULT_ACTION_MODE;
-        threshold = DEFAULT_THRESHOLD_HIGH;
-        ai_enabled = DEFAULT_ENABLE_AI;
-    }
-
-    if (ai_enabled == 0 && threshold > 0) {
-        return TC_ACT_OK;
-    }
-
     /*
      * 步骤 3：包头解析 - 构建五元组流标识
      *
@@ -909,7 +886,9 @@ int net_predictor(struct __sk_buff *skb) {
         new_ctx.last_ts = now;
         new_ctx.init_done = 0;
         new_ctx.last_inference_ts = 0;
+        new_ctx.fast_cache_until_ts = 0;
         new_ctx.cached_prob = 0;
+        new_ctx.fast_cache_safe = 0;
 
         /* TCP 流：初始化重传计数器快照 */
         if (is_tcp) {
@@ -924,6 +903,39 @@ int net_predictor(struct __sk_buff *skb) {
 
         bpf_map_update_elem(&flow_map, &fkey, &new_ctx, BPF_ANY);
         return TC_ACT_OK;  /* 第一个包只初始化，不预测 */
+    }
+
+    /*
+     * NetP v2 真正的逐流快速路径（TCP）
+     *
+     * 上一次完整评估确认该 TCP 流处于安全区后，在 1ms 缓存窗口内直接放行。
+     * 这里位于 policy/weight map、TCP socket 读取、EMA 和特征工程之前，因此
+     * 稳定高 PPS 流的常态成本只剩包头解析 + 一次 LRU flow lookup。
+     *
+     * UDP 继续逐包更新，因为其 D0 特征来自包间隔；跳过会改变特征语义。
+     */
+    if (is_tcp && ctx->fast_cache_safe && now < ctx->fast_cache_until_ts) {
+        return TC_ACT_OK;
+    }
+
+    /* 控制面只在需要完整评估时读取。模型权重继续延迟到真正执行 NN 时读取。 */
+    struct control_policy *p = bpf_map_lookup_elem(&policy_map, &zero);
+    if (!p) return TC_ACT_OK;
+
+    int dynamic_dead_zone = get_dynamic_dead_zone();
+
+    int action_mode = p->action_mode;
+    int threshold = p->threshold_high;
+    int ai_enabled = p->enable_ai;
+
+    if (action_mode == 0 && threshold == 0 && ai_enabled == 0) {
+        action_mode = DEFAULT_ACTION_MODE;
+        threshold = DEFAULT_THRESHOLD_HIGH;
+        ai_enabled = DEFAULT_ENABLE_AI;
+    }
+
+    if (ai_enabled == 0 && threshold > 0) {
+        return TC_ACT_OK;
     }
 
     /*
@@ -967,8 +979,10 @@ int net_predictor(struct __sk_buff *skb) {
         raw_f1 = btsk->srtt_us >> 3;  /* 平滑往返时延（微秒）*/
 
         /* 统计 RTT 数据用于实验模式（采样：每 10 个包统计一次）*/
-        static u64 sample_counter = 0;
-        if ((++sample_counter & 0x9) == 0) {
+        /* per-CPU 近似 1/16 采样，避免共享静态计数器的跨核竞争。
+         * 统计用途无需精确 1/10；2^N 掩码可生成更便宜的热路径代码。 */
+        u32 stats_sample = bpf_get_prandom_u32();
+        if ((stats_sample & 0xF) == 0) {
             u32 rtt_us = btsk->srtt_us >> 3;
             update_stat_n(STAT_RTT_SUM_US, rtt_us);
             update_stat(STAT_RTT_COUNT);
@@ -979,7 +993,7 @@ int net_predictor(struct __sk_buff *skb) {
         raw_pacing = (int)(pacing_rate_bps >> 12);
 
         /* 统计吞吐量数据用于实验模式（采样：每 10 个包统计一次）*/
-        if ((sample_counter & 0x9) == 0) {
+        if ((stats_sample & 0xF) == 0) {
             u64 throughput_kbps = pacing_rate_bps >> 10;
             update_stat_n(STAT_THROUGHPUT_SUM, (u32)throughput_kbps);
             update_stat(STAT_THROUGHPUT_COUNT);
@@ -1433,13 +1447,20 @@ int net_predictor(struct __sk_buff *skb) {
     int output = 0;
 
     if (use_fast_path) {
-        /* 机械快速路径：跳过推理，使用缓存 */
+        /* 机械快速路径：跳过推理，使用缓存。TCP 安全流进入 1ms 极短缓存。 */
         output = ctx->cached_prob;
+        if (is_tcp && ground_truth == 0 && ctx->smooth_risk < dynamic_dead_zone) {
+            ctx->fast_cache_safe = 1;
+            ctx->fast_cache_until_ts = now + FAST_CACHE_INTERVAL_NS;
+        }
         goto data_report;
     }
 
     /* AI 慢速路径：检查采样间隔后执行推理 */
     if (now - ctx->last_inference_ts > MIN_INFERENCE_INTERVAL_NS) {
+        /* 权重只在真正执行 NN 时读取；稳定流和 10ms 推理限频命中时完全跳过该 lookup。 */
+        struct model_weights *w = bpf_map_lookup_elem(&weight_map, &zero);
+        if (!w) return TC_ACT_OK;
         output = run_neural_inference(input, w);
         ctx->cached_prob = output;
         ctx->last_inference_ts = now;
@@ -1464,8 +1485,16 @@ int net_predictor(struct __sk_buff *skb) {
 
     /* 死区滤波：低于阈值时不干预，保护 TCP 自然收敛 */
     if (smooth_risk < dynamic_dead_zone) {
+        if (is_tcp && ground_truth == 0) {
+            ctx->fast_cache_safe = 1;
+            ctx->fast_cache_until_ts = now + FAST_CACHE_INTERVAL_NS;
+        }
         goto data_report;
     }
+
+    /* 风险进入动作区，立即失效安全缓存。 */
+    ctx->fast_cache_safe = 0;
+    ctx->fast_cache_until_ts = 0;
 
     update_stat(STAT_HIGH_RISK);
 
