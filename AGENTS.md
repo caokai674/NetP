@@ -31,7 +31,7 @@ sudo ./scripts/netsim_causal.sh eth0 60 congestion
 
 **数据流**：
 - 内核 → 用户态：RingBuffer 传递训练样本
-- 用户态 → 内核：ModelPublisher 将 float32 量化为 int16，先写 weight_map 非活跃槽，再通过 model_state_map 原子切换 active slot
+- 用户态 → 内核：ModelPublisher 将 float32 量化为 int16；发布时先把非活跃槽 epoch 标为奇数、写完整权重、再写偶数 epoch，最后切换 model_state_map。内核推理前后校验 epoch，检测槽位复用竞态
 
 ## 代码结构
 
