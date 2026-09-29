@@ -299,6 +299,7 @@ class Benchmark:
         self.runs_dir = self.save_dir / "runs"
         self.weight_file = Path("/var/netpredictor/weights.bin")
         self.original_weight_backup = self.save_dir / "original_weights.bin"
+        self.canonical_weight_snapshot = self.save_dir / "benchmark_weights.bin"
         self.original_weight_existed = False
         self.run_weight_snapshot = Path(args.weights).resolve() if args.weights else None
         self.run_weight_sha256 = ""
@@ -342,12 +343,13 @@ class Benchmark:
             self.original_weight_existed = True
             shutil.copy2(self.weight_file, self.original_weight_backup)
 
-        snapshot_path = (
+        snapshot_source = (
             self.run_weight_snapshot
             if self.run_weight_snapshot
             else self.original_weight_backup
         )
-        self.run_weight_sha256 = sha256_file(snapshot_path)
+        shutil.copy2(snapshot_source, self.canonical_weight_snapshot)
+        self.run_weight_sha256 = sha256_file(self.canonical_weight_snapshot)
 
         self._add_worktree(self.base_wt, self.baseline_sha)
         self._add_worktree(self.cand_wt, self.candidate_sha)
@@ -464,12 +466,7 @@ class Benchmark:
 
     def _restore_run_weights(self):
         self.weight_file.parent.mkdir(parents=True, exist_ok=True)
-        if self.run_weight_snapshot:
-            shutil.copy2(self.run_weight_snapshot, self.weight_file)
-        elif self.original_weight_existed:
-            shutil.copy2(self.original_weight_backup, self.weight_file)
-        else:
-            self.weight_file.unlink(missing_ok=True)
+        shutil.copy2(self.canonical_weight_snapshot, self.weight_file)
 
     def _restore_original_weights(self):
         try:
