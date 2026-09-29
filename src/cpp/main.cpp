@@ -40,7 +40,7 @@
  *      内核检测到丢包/异常 → RingBuffer → enqueue_train_event()/trainer_loop() → TinyNN.train()
  *
  *   2. 权重同步流（用户态 → 内核）：
- *      TinyNN.export_weights() → bpf_map_update_elem() → weight_map
+ *      TinyNN.export_weights() → ModelPublisher → inactive weight slot → model_state_map
  *
  *   3. 探测数据流（用户态 → 内核）：
  *      ProbeManager.loop() → probe_map → 内核读取全局拥塞态势
@@ -100,6 +100,7 @@
 #include "AdaptiveGating.h" /* 自适应门控控制器：区分系统性盲区与随机噪声 */
 #include "ConfusionMatrixController.h"
 #include "BpfStats.h" /* 混淆矩阵动态控制器：基于 TP/FP/FN/TN 调整阈值 */
+#include "ModelPublisher.h" /* 双缓冲模型权重发布器 */
 
 /* --------------------------------------------------------------------------
  * 全局变量声明
@@ -127,17 +128,20 @@ static bool g_tc_hook_created = false;
 
 /* 神经网络实例（延迟初始化，等待随机数种子设置后创建）*/
 static std::unique_ptr<TinyNN> nn_engine;
+static std::unique_ptr<ModelPublisher> g_model_publisher;
 
 /* 权重文件持久化路径 */
 static const char* WEIGHT_FILE_PATH = "/var/netpredictor/weights.bin";
 
 /* BPF Map 文件描述符（-1 表示未初始化）*/
-static int weight_map_fd = -1;        /* 权重 Map，用于同步神经网络权重到内核 */
+static int weight_map_fd = -1;        /* 双槽权重 Map */
+static int model_state_map_fd = -1;   /* 活跃权重槽位 / generation */
 static int policy_map_fd = -1;        /* 策略 Map，用于更新采样率等配置 */
 static int stats_map_fd = -1;         /* 统计 Map，用于读取内核统计数据 */
 
 /* 训练状态 */
 static std::atomic<int> train_count{0}; /* 累计训练样本计数器（训练线程写，主线程读）*/
+static std::atomic<uint64_t> model_publish_failures{0}; /* 权重双缓冲发布失败次数 */
 
 /* 热身模式相关变量 */
 static std::atomic<bool> warmup_mode{true}; /* 是否处于热身模式（训练线程可切换）*/
@@ -1307,12 +1311,19 @@ static int process_train_sample(const struct train_sample *s) {
 
     if (current_train_count > 0 &&
         current_train_count % update_interval == 0 &&
-        weight_map_fd >= 0) {
+        g_model_publisher) {
         struct model_weights w_kernel;
         nn_engine->export_weights(&w_kernel);
 
-        int key = 0;
-        bpf_map_update_elem(weight_map_fd, &key, &w_kernel, BPF_ANY);
+        if (!g_model_publisher->publish(w_kernel)) {
+            const uint64_t failures =
+                model_publish_failures.fetch_add(1, std::memory_order_relaxed) + 1;
+            /* 仅 debug 模式按 1,2,4,8... 次指数退避打印，避免故障时刷屏。 */
+            if (g_debug_mode && (failures & (failures - 1)) == 0) {
+                std::cerr << "[ModelPublisher] publish failed, count="
+                          << failures << std::endl;
+            }
+        }
     }
 
     /* 步骤5: 检查热身是否完成 */
@@ -1598,6 +1609,7 @@ int main(int argc, char *argv[]) {
     /* 阶段3: 获取 BPF Map 文件描述符 */
     struct bpf_map *policy_map = bpf_object__find_map_by_name(obj, "policy_map");
     struct bpf_map *weight_map = bpf_object__find_map_by_name(obj, "weight_map");
+    struct bpf_map *model_state_map = bpf_object__find_map_by_name(obj, "model_state_map");
     struct bpf_map *rb_high_map = bpf_object__find_map_by_name(obj, "rb_high");
     struct bpf_map *rb_low_map = bpf_object__find_map_by_name(obj, "rb_low");
     struct bpf_map *stats_map = bpf_object__find_map_by_name(obj, "stats_map");
@@ -1609,7 +1621,7 @@ int main(int argc, char *argv[]) {
     struct bpf_map *budget_status_map = bpf_object__find_map_by_name(obj, "budget_status_map");
     struct bpf_map *dynamic_ctrl_map = bpf_object__find_map_by_name(obj, "dynamic_ctrl_map");
 
-    if (!policy_map || !weight_map || !rb_high_map || !rb_low_map || !stats_map ||
+    if (!policy_map || !weight_map || !model_state_map || !rb_high_map || !rb_low_map || !stats_map ||
         !clone_budget_map || !probe_map || !report_map || !budget_config_map || !budget_status_map ||
         !dynamic_ctrl_map) {
         Dashboard::print_error("Failed to find BPF maps");
@@ -1620,6 +1632,7 @@ int main(int argc, char *argv[]) {
 
     policy_map_fd = bpf_map__fd(policy_map);
     weight_map_fd = bpf_map__fd(weight_map);
+    model_state_map_fd = bpf_map__fd(model_state_map);
     stats_map_fd = bpf_map__fd(stats_map);
     clone_budget_percpu_fd = bpf_map__fd(clone_budget_map);
     probe_map_fd = bpf_map__fd(probe_map);
@@ -1669,10 +1682,14 @@ int main(int argc, char *argv[]) {
     struct model_weights w_init;
     nn_engine->export_weights(&w_init);
 
-    if (bpf_map_update_elem(weight_map_fd, &key, &w_init, BPF_ANY) != 0) {
-        Dashboard::print_error("Failed to initialize weights");
+    g_model_publisher =
+        std::make_unique<ModelPublisher>(weight_map_fd, model_state_map_fd);
+    if (!g_model_publisher->initialize(w_init)) {
+        Dashboard::print_error("Failed to initialize double-buffer model weights");
+        bpf_object__close(obj);
+        return 1;
     }
-    Dashboard::print_init_step("Neural network weights uploaded");
+    Dashboard::print_init_step("Neural network double-buffer weights initialized");
 
     /* 初始化辅助 Map */
     struct probe_ctx p_init;
