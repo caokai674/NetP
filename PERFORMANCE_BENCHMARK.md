@@ -55,7 +55,7 @@ Round 4: candidate -> baseline
 
 为保证 A/B 可复现，正式测试要求存在固定模型快照：
 
-- 当前 `/var/netpredictor/weights.bin` 存在：启动时复制为本次 benchmark 的 canonical snapshot。
+- 当前 `/var/netpredictor/weights.bin` 存在：启动时复制到结果目录，形成本次 benchmark 的 immutable canonical snapshot。
 - 指定固定权重：
 
 ```bash
@@ -64,7 +64,7 @@ Round 4: candidate -> baseline
 
 若两者都不存在，benchmark 会直接退出，避免 Xavier 随机初始化把模型状态差异混入结果。
 
-每个 case 的 warmup 使用独立 NetP 进程。warmup 完成后停止该进程、重新恢复 canonical snapshot，再启动新的正式测量进程，因此 warmup 产生的在线训练状态不会进入正式测试。正式测量期间在线学习继续运行，其 CPU 成本与模型演化属于端到端系统表现；每个 run 会记录初始/结束权重 SHA-256 与训练样本计数，便于识别状态漂移。
+每个 case 的 warmup 使用独立 NetP 进程。warmup 完成后停止该进程、从 immutable canonical snapshot 重新恢复权重，再启动新的正式测量进程，因此 warmup 产生的在线训练状态不会进入正式测试。正式测量期间在线学习继续运行，其 CPU 成本与模型演化属于端到端系统表现；每个 run 会记录初始/结束权重 SHA-256 与训练样本计数，便于识别状态漂移。
 
 测试结束后会恢复原来的权重文件。
 
