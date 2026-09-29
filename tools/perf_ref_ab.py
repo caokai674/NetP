@@ -636,8 +636,8 @@ class Benchmark:
         print((self.save_dir / "compare.md").read_text())
 
     def execute(self):
-        self.setup()
         try:
+            self.setup()
             for rnd in range(1, self.args.rounds + 1):
                 if rnd % 2:
                     self.run_case(
