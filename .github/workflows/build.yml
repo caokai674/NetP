@@ -25,7 +25,8 @@ jobs:
           make
       - name: Validate benchmark tool
         run: |
-          python3 -m py_compile tools/perf_ref_ab.py
+          python3 -m py_compile tools/perf_ref_ab.py tools/test_perf_ref_ab.py
+          python3 -m unittest -v tools/test_perf_ref_ab.py
           python3 tools/perf_ref_ab.py --help >/dev/null
       - name: Verify eBPF object can load
         run: |
