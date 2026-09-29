@@ -93,34 +93,29 @@ struct {
 } policy_map SEC(".maps");
 
 /*
- * Map 2: 神经网络权重表
+ * Map 2: 双缓冲神经网络权重表
  *
- * 存储量化后的神经网络参数，包括：
- *   - w1[7][8]: 输入层到隐藏层的权重矩阵
- *   - b1[8]:    隐藏层偏置向量
- *   - w2[8][1]: 隐藏层到输出层的权重矩阵
- *   - b2[1]:    输出层偏置
+ * 两个槽位中只有一个处于活跃状态。用户态在线训练发布新模型时：
+ *   1. 完整写入非活跃槽位
+ *   2. 更新 model_state_map 切换 active_slot
  *
- * 并发安全性分析：
- *
- * 用户态通过 bpf_map_update_elem() 更新权重时，底层是 memcpy 操作，
- * 并非原子操作。理论上内核态推理时可能读到部分新、部分旧的权重。
- *
- * 但实际风险极低：
- *   1. 更新频率低：每 50 次训练才同步一次，约每秒 1-2 次
- *   2. 时间窗口小：130 字节的 memcpy 耗时不到 100 纳秒
- *   3. 碰撞概率低：必须恰好在此纳秒窗口内执行推理，概率 < 0.001%
- *   4. 影响可控：最多导致单次推理结果异常，下一个包立即恢复正常
- *
- * 如需更高可靠性，可采用双缓冲方案：将 max_entries 设为 2，用户态
- * 先写入非活跃槽位，再原子切换索引。
+ * 内核在实际执行 NN 推理时先复制 active_slot 到局部标量，再读取对应权重，
+ * 因而一次推理固定使用同一代模型。发布失败时旧 active_slot 保持不变。
  */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, MODEL_WEIGHT_SLOTS);
+    __type(key, u32);
+    __type(value, struct model_weights);
+} weight_map SEC(".maps");
+
+/* 当前活跃权重槽位及发布代数。用户态单写，内核只读。 */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
     __type(key, u32);
-    __type(value, struct model_weights);
-} weight_map SEC(".maps");
+    __type(value, struct model_publish_state);
+} model_state_map SEC(".maps");
 
 /*
  * Map 3: 双环形缓冲区 (Dual Ring Buffer) - 解决优先级反转问题
@@ -1458,8 +1453,18 @@ int net_predictor(struct __sk_buff *skb) {
 
     /* AI 慢速路径：检查采样间隔后执行推理 */
     if (now - ctx->last_inference_ts > MIN_INFERENCE_INTERVAL_NS) {
-        /* 权重只在真正执行 NN 时读取；稳定流和 10ms 推理限频命中时完全跳过该 lookup。 */
-        struct model_weights *w = bpf_map_lookup_elem(&weight_map, &zero);
+        /*
+         * 权重只在真正执行 NN 时读取。先把 selector 复制到局部标量，
+         * 随后即使用户态发布下一代模型，本次推理仍固定读取同一槽位。
+         */
+        struct model_publish_state *model_state =
+            bpf_map_lookup_elem(&model_state_map, &zero);
+        if (!model_state) return TC_ACT_OK;
+
+        u32 weight_slot = model_state->active_slot;
+        if (weight_slot >= MODEL_WEIGHT_SLOTS) return TC_ACT_OK;
+
+        struct model_weights *w = bpf_map_lookup_elem(&weight_map, &weight_slot);
         if (!w) return TC_ACT_OK;
         output = run_neural_inference(input, w);
         ctx->cached_prob = output;
