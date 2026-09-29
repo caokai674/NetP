@@ -118,6 +118,18 @@ struct {
 } model_state_map SEC(".maps");
 
 /*
+ * 每个权重槽的 epoch/seqlock。
+ * 奇数：用户态正在覆盖该槽；偶数：完整稳定的一代。
+ * 推理前后读取同一 epoch，可检测“旧 reader 尚未结束时槽位被复用”的极端竞态。
+ */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, MODEL_WEIGHT_SLOTS);
+    __type(key, u32);
+    __type(value, u32);
+} model_epoch_map SEC(".maps");
+
+/*
  * Map 3: 双环形缓冲区 (Dual Ring Buffer) - 解决优先级反转问题
  *
  * 问题背景：
@@ -1462,14 +1474,39 @@ int net_predictor(struct __sk_buff *skb) {
         if (!model_state) return TC_ACT_OK;
 
         u32 weight_slot = model_state->active_slot;
-        if (weight_slot >= MODEL_WEIGHT_SLOTS) return TC_ACT_OK;
+        u32 expected_generation = model_state->generation;
+        if (weight_slot >= MODEL_WEIGHT_SLOTS || (expected_generation & 1u))
+            return TC_ACT_OK;
+
+        u32 *epoch_before_ptr = bpf_map_lookup_elem(&model_epoch_map, &weight_slot);
+        if (!epoch_before_ptr) return TC_ACT_OK;
+        u32 epoch_before = *epoch_before_ptr;
+        if (epoch_before != expected_generation || (epoch_before & 1u))
+            return TC_ACT_OK;
 
         struct model_weights *w = bpf_map_lookup_elem(&weight_map, &weight_slot);
         if (!w) return TC_ACT_OK;
-        output = run_neural_inference(input, w);
-        ctx->cached_prob = output;
-        ctx->last_inference_ts = now;
-        update_stat(STAT_PREDICTED);
+        int candidate_output = run_neural_inference(input, w);
+
+        /*
+         * 若该槽在推理期间被下一轮发布复用，epoch 会先变成奇数。
+         * 此时丢弃 candidate_output，沿用上一缓存结果，避免把混合代权重
+         * 的结果写入 smooth_risk / 控制动作。
+         */
+        u32 *epoch_after_ptr = bpf_map_lookup_elem(&model_epoch_map, &weight_slot);
+        if (!epoch_after_ptr) {
+            output = ctx->cached_prob;
+        } else {
+            u32 epoch_after = *epoch_after_ptr;
+            if (epoch_after != expected_generation || (epoch_after & 1u)) {
+                output = ctx->cached_prob;
+            } else {
+                output = candidate_output;
+                ctx->cached_prob = output;
+                ctx->last_inference_ts = now;
+                update_stat(STAT_PREDICTED);
+            }
+        }
     } else {
         output = ctx->cached_prob;
     }
