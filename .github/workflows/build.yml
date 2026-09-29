@@ -28,6 +28,10 @@ jobs:
           python3 -m py_compile tools/perf_ref_ab.py tools/test_perf_ref_ab.py
           python3 -m unittest -v tools/test_perf_ref_ab.py
           python3 tools/perf_ref_ab.py --help >/dev/null
+      - name: Test model publisher
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra tools/test_model_publisher.cpp -lbpf -lelf -o /tmp/test_model_publisher
+          /tmp/test_model_publisher
       - name: Verify eBPF object can load
         run: |
           sudo mkdir -p /sys/fs/bpf
