@@ -61,6 +61,7 @@
 #include <array>
 #include <bpf/bpf.h>
 #include "../common.h"
+#include "BpfStats.h"
 
 /* --------------------------------------------------------------------------
  * MetricHistory - 环形缓冲区：存储 30 秒历史数据（1Hz 采样）
@@ -1736,16 +1737,16 @@ private:
     /*
      * read_stat - 从内核统计 Map 读取单个计数器
      *
-     * 通过 bpf_map_lookup_elem 系统调用读取指定索引的统计值。
+     * 读取指定索引的 per-CPU 统计值并在用户态求和。
      * 这是用户态与内核态之间数据交换的标准方式。
      */
     void read_stat(uint32_t key, uint64_t& value) {
-        bpf_map_lookup_elem(stats_map_fd_, &key, &value);
+        bpf_percpu_u64_lookup_sum(stats_map_fd_, &key, &value);
     }
 
     uint64_t read_stat(uint32_t key) {
         uint64_t value = 0;
-        bpf_map_lookup_elem(stats_map_fd_, &key, &value);
+        bpf_percpu_u64_lookup_sum(stats_map_fd_, &key, &value);
         return value;
     }
 
