@@ -95,39 +95,64 @@ struct {
 /*
  * Map 2: 双缓冲神经网络权重表
  *
- * 两个槽位中只有一个处于活跃状态。用户态在线训练发布新模型时：
- *   1. 完整写入非活跃槽位
- *   2. 更新 model_state_map 切换 active_slot
- *
- * 内核在实际执行 NN 推理时先复制 active_slot 到局部标量，再读取对应权重，
- * 因而一次推理固定使用同一代模型。发布失败时旧 active_slot 保持不变。
+ * 每个槽位带独立 bpf_spin_lock 和 generation。用户态只更新非活跃槽，
+ * 并使用 BPF_F_LOCK 与数据面复制操作同步。这样槽位被再次复用时，
+ * 老 reader 要么先完成一致快照，要么等待 writer 完成，不会观察到混合代权重。
  */
+struct locked_model_slot {
+    struct bpf_spin_lock lock;
+    u32 generation;
+    struct model_weights weights;
+};
+
+struct locked_model_state {
+    struct bpf_spin_lock lock;
+    u32 active_slot;
+    u32 generation;
+};
+
+_Static_assert(sizeof(struct locked_model_slot) == sizeof(struct model_slot_wire),
+               "model_slot wire/BPF layout mismatch");
+_Static_assert(sizeof(struct locked_model_state) == sizeof(struct model_publish_state_wire),
+               "model_state wire/BPF layout mismatch");
+_Static_assert(__builtin_offsetof(struct locked_model_slot, generation) ==
+               __builtin_offsetof(struct model_slot_wire, generation),
+               "model_slot generation offset mismatch");
+_Static_assert(__builtin_offsetof(struct locked_model_slot, weights) ==
+               __builtin_offsetof(struct model_slot_wire, weights),
+               "model_slot weights offset mismatch");
+_Static_assert(__builtin_offsetof(struct locked_model_state, active_slot) ==
+               __builtin_offsetof(struct model_publish_state_wire, active_slot),
+               "model_state active_slot offset mismatch");
+_Static_assert(__builtin_offsetof(struct locked_model_state, generation) ==
+               __builtin_offsetof(struct model_publish_state_wire, generation),
+               "model_state generation offset mismatch");
+
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, MODEL_WEIGHT_SLOTS);
     __type(key, u32);
-    __type(value, struct model_weights);
+    __type(value, struct locked_model_slot);
 } weight_map SEC(".maps");
 
-/* 当前活跃权重槽位及发布代数。用户态单写，内核只读。 */
+/* 当前活跃槽位及 generation。锁保证 selector 在所有架构上以一致快照读取。 */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
     __type(key, u32);
-    __type(value, struct model_publish_state);
+    __type(value, struct locked_model_state);
 } model_state_map SEC(".maps");
 
 /*
- * 每个权重槽的 epoch/seqlock。
- * 奇数：用户态正在覆盖该槽；偶数：完整稳定的一代。
- * 推理前后读取同一 epoch，可检测“旧 reader 尚未结束时槽位被复用”的极端竞态。
+ * 每 CPU 推理快照。reader 先取得本 CPU scratch，再在槽位锁内复制 146B 权重，
+ * 解锁后才执行 bpf_loop，因此锁区内没有 helper/BPF-to-BPF 调用。
  */
 struct {
-    __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, MODEL_WEIGHT_SLOTS);
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
     __type(key, u32);
-    __type(value, u32);
-} model_epoch_map SEC(".maps");
+    __type(value, struct model_weights);
+} model_snapshot_map SEC(".maps");
 
 /*
  * Map 3: 双环形缓冲区 (Dual Ring Buffer) - 解决优先级反转问题
@@ -1466,46 +1491,44 @@ int net_predictor(struct __sk_buff *skb) {
     /* AI 慢速路径：检查采样间隔后执行推理 */
     if (now - ctx->last_inference_ts > MIN_INFERENCE_INTERVAL_NS) {
         /*
-         * 权重只在真正执行 NN 时读取。先把 selector 复制到局部标量，
-         * 随后即使用户态发布下一代模型，本次推理仍固定读取同一槽位。
+         * selector 与权重槽都使用 bpf_spin_lock 取得一致快照。
+         * 锁区只执行普通 load/store；神经网络的 bpf_loop 在解锁后运行。
          */
-        struct model_publish_state *model_state =
+        struct locked_model_state *model_state =
             bpf_map_lookup_elem(&model_state_map, &zero);
         if (!model_state) return TC_ACT_OK;
 
-        u32 weight_slot = model_state->active_slot;
-        u32 expected_generation = model_state->generation;
-        if (weight_slot >= MODEL_WEIGHT_SLOTS || (expected_generation & 1u))
+        u32 weight_slot;
+        u32 expected_generation;
+        bpf_spin_lock(&model_state->lock);
+        weight_slot = model_state->active_slot;
+        expected_generation = model_state->generation;
+        bpf_spin_unlock(&model_state->lock);
+
+        if (weight_slot >= MODEL_WEIGHT_SLOTS)
             return TC_ACT_OK;
 
-        u32 *epoch_before_ptr = bpf_map_lookup_elem(&model_epoch_map, &weight_slot);
-        if (!epoch_before_ptr) return TC_ACT_OK;
-        u32 epoch_before = *epoch_before_ptr;
-        if (epoch_before != expected_generation || (epoch_before & 1u))
-            return TC_ACT_OK;
+        struct locked_model_slot *slot =
+            bpf_map_lookup_elem(&weight_map, &weight_slot);
+        struct model_weights *snapshot =
+            bpf_map_lookup_elem(&model_snapshot_map, &zero);
+        if (!slot || !snapshot) return TC_ACT_OK;
 
-        struct model_weights *w = bpf_map_lookup_elem(&weight_map, &weight_slot);
-        if (!w) return TC_ACT_OK;
-        int candidate_output = run_neural_inference(input, w);
+        u32 slot_generation;
+        bpf_spin_lock(&slot->lock);
+        slot_generation = slot->generation;
+        if (slot_generation == expected_generation) {
+            __builtin_memcpy(snapshot, &slot->weights, sizeof(*snapshot));
+        }
+        bpf_spin_unlock(&slot->lock);
 
-        /*
-         * 若该槽在推理期间被下一轮发布复用，epoch 会先变成奇数。
-         * 此时丢弃 candidate_output，沿用上一缓存结果，避免把混合代权重
-         * 的结果写入 smooth_risk / 控制动作。
-         */
-        u32 *epoch_after_ptr = bpf_map_lookup_elem(&model_epoch_map, &weight_slot);
-        if (!epoch_after_ptr) {
+        if (slot_generation != expected_generation) {
             output = ctx->cached_prob;
         } else {
-            u32 epoch_after = *epoch_after_ptr;
-            if (epoch_after != expected_generation || (epoch_after & 1u)) {
-                output = ctx->cached_prob;
-            } else {
-                output = candidate_output;
-                ctx->cached_prob = output;
-                ctx->last_inference_ts = now;
-                update_stat(STAT_PREDICTED);
-            }
+            output = run_neural_inference(input, snapshot);
+            ctx->cached_prob = output;
+            ctx->last_inference_ts = now;
+            update_stat(STAT_PREDICTED);
         }
     } else {
         output = ctx->cached_prob;

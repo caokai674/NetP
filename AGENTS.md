@@ -31,7 +31,7 @@ sudo ./scripts/netsim_causal.sh eth0 60 congestion
 
 **数据流**：
 - 内核 → 用户态：RingBuffer 传递训练样本
-- 用户态 → 内核：ModelPublisher 将 float32 量化为 int16；发布时先把非活跃槽 epoch 标为奇数、写完整权重、再写偶数 epoch，最后切换 model_state_map。内核推理前后校验 epoch，检测槽位复用竞态
+- 用户态 → 内核：ModelPublisher 将 float32 量化为 int16；非活跃槽与 selector 都通过 BPF_F_LOCK 发布。内核在对应 bpf_spin_lock 下复制 selector/权重到 Per-CPU 快照，解锁后执行推理，避免跨 CPU 可见性和槽位复用竞态
 
 ## 代码结构
 

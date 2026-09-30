@@ -479,8 +479,8 @@ sudo ./netpredictor <网卡名> # 使用--debug参数开启debug模式
                     │  正常期: interval = 50             │
                     │                                     │
                     │  nn_engine->export_weights()       │
-                    │  odd epoch → 写 inactive slot     │
-                    │  even epoch → 切 active slot       │
+                    │  BPF_F_LOCK 写 inactive slot     │
+                    │  锁保护切换 active slot            │
                     └─────────────────┬───────────────────┘
                                       │
                                       ▼
@@ -907,9 +907,9 @@ sudo ./netpredictor <网卡名> # 使用--debug参数开启debug模式
 │  │       Map 名称      │       类型        │               用途                      │ │
 │  ├────────────────────┼───────────────────┼────────────────────────────────────────┤ │
 │  │ policy_map         │ ARRAY             │ 策略配置（用户态写，内核态读）          │ │
-│  │ weight_map         │ ARRAY(2 slots)    │ 双缓冲神经网络权重                      │ │
-│  │ model_state_map    │ ARRAY             │ active slot + model generation          │ │
-│  │ model_epoch_map    │ ARRAY(2 slots)    │ 每槽 seqlock/epoch，检测并发复用         │ │
+│  │ weight_map         │ ARRAY(2 slots)    │ 带锁双缓冲权重 + generation             │ │
+│  │ model_state_map    │ ARRAY             │ 带锁 active slot + generation           │ │
+│  │ model_snapshot_map │ PERCPU_ARRAY      │ 每 CPU 一致性推理快照                   │ │
 │  │ flow_map           │ LRU_HASH          │ 每流状态（内核态读写，自动淘汰）         │ │
 │  │ rb_high            │ RINGBUF           │ 高优先级训练样本（内核态写，用户态读）   │ │
 │  │ rb_low             │ RINGBUF           │ 低优先级训练样本（内核态写，用户态读）   │ │

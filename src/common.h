@@ -492,16 +492,23 @@ struct model_weights {
 };
 
 /*
- * 模型发布状态
+ * 模型发布 ABI
  *
- * weight_map 使用两个槽位。用户态先完整写入非活跃槽，再更新本结构，
- * 让内核在一次推理中只读取某一代完整权重。generation 便于调试和观测，
- * active_slot 只能取 0 或 1。generation 使用偶数表示已完整发布的代；
- * 奇数 epoch 只存在于 model_epoch_map，表示该槽正在被用户态覆盖。
+ * eBPF 侧的实际 map value 在首字段使用 struct bpf_spin_lock。
+ * 用户态不能直接写该锁字段，因此共享头文件保留同尺寸的 lock_word 占位；
+ * ModelPublisher 通过 BPF_F_LOCK 更新其余字段。core.bpf.c 使用静态断言校验
+ * wire 结构与 BPF 锁结构的大小和关键字段偏移一致。
  */
 #define MODEL_WEIGHT_SLOTS 2
 
-struct model_publish_state {
+struct model_slot_wire {
+    unsigned int lock_word;
+    unsigned int generation;
+    struct model_weights weights;
+};
+
+struct model_publish_state_wire {
+    unsigned int lock_word;
     unsigned int active_slot;
     unsigned int generation;
 };
