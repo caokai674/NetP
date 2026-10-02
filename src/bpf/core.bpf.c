@@ -93,34 +93,66 @@ struct {
 } policy_map SEC(".maps");
 
 /*
- * Map 2: 神经网络权重表
+ * Map 2: 双缓冲神经网络权重表
  *
- * 存储量化后的神经网络参数，包括：
- *   - w1[7][8]: 输入层到隐藏层的权重矩阵
- *   - b1[8]:    隐藏层偏置向量
- *   - w2[8][1]: 隐藏层到输出层的权重矩阵
- *   - b2[1]:    输出层偏置
- *
- * 并发安全性分析：
- *
- * 用户态通过 bpf_map_update_elem() 更新权重时，底层是 memcpy 操作，
- * 并非原子操作。理论上内核态推理时可能读到部分新、部分旧的权重。
- *
- * 但实际风险极低：
- *   1. 更新频率低：每 50 次训练才同步一次，约每秒 1-2 次
- *   2. 时间窗口小：130 字节的 memcpy 耗时不到 100 纳秒
- *   3. 碰撞概率低：必须恰好在此纳秒窗口内执行推理，概率 < 0.001%
- *   4. 影响可控：最多导致单次推理结果异常，下一个包立即恢复正常
- *
- * 如需更高可靠性，可采用双缓冲方案：将 max_entries 设为 2，用户态
- * 先写入非活跃槽位，再原子切换索引。
+ * 每个槽位带独立 bpf_spin_lock 和 generation。用户态只更新非活跃槽，
+ * 并使用 BPF_F_LOCK 与数据面复制操作同步。这样槽位被再次复用时，
+ * 老 reader 要么先完成一致快照，要么等待 writer 完成，不会观察到混合代权重。
  */
+struct locked_model_slot {
+    struct bpf_spin_lock lock;
+    u32 generation;
+    struct model_weights weights;
+};
+
+struct locked_model_state {
+    struct bpf_spin_lock lock;
+    u32 active_slot;
+    u32 generation;
+};
+
+_Static_assert(sizeof(struct locked_model_slot) == sizeof(struct model_slot_wire),
+               "model_slot wire/BPF layout mismatch");
+_Static_assert(sizeof(struct locked_model_state) == sizeof(struct model_publish_state_wire),
+               "model_state wire/BPF layout mismatch");
+_Static_assert(__builtin_offsetof(struct locked_model_slot, generation) ==
+               __builtin_offsetof(struct model_slot_wire, generation),
+               "model_slot generation offset mismatch");
+_Static_assert(__builtin_offsetof(struct locked_model_slot, weights) ==
+               __builtin_offsetof(struct model_slot_wire, weights),
+               "model_slot weights offset mismatch");
+_Static_assert(__builtin_offsetof(struct locked_model_state, active_slot) ==
+               __builtin_offsetof(struct model_publish_state_wire, active_slot),
+               "model_state active_slot offset mismatch");
+_Static_assert(__builtin_offsetof(struct locked_model_state, generation) ==
+               __builtin_offsetof(struct model_publish_state_wire, generation),
+               "model_state generation offset mismatch");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, MODEL_WEIGHT_SLOTS);
+    __type(key, u32);
+    __type(value, struct locked_model_slot);
+} weight_map SEC(".maps");
+
+/* 当前活跃槽位及 generation。锁保证 selector 在所有架构上以一致快照读取。 */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
     __type(key, u32);
+    __type(value, struct locked_model_state);
+} model_state_map SEC(".maps");
+
+/*
+ * 每 CPU 推理快照。reader 先取得本 CPU scratch，再在槽位锁内复制 146B 权重，
+ * 解锁后才执行 bpf_loop，因此锁区内没有 helper/BPF-to-BPF 调用。
+ */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, u32);
     __type(value, struct model_weights);
-} weight_map SEC(".maps");
+} model_snapshot_map SEC(".maps");
 
 /*
  * Map 3: 双环形缓冲区 (Dual Ring Buffer) - 解决优先级反转问题
@@ -1458,13 +1490,46 @@ int net_predictor(struct __sk_buff *skb) {
 
     /* AI 慢速路径：检查采样间隔后执行推理 */
     if (now - ctx->last_inference_ts > MIN_INFERENCE_INTERVAL_NS) {
-        /* 权重只在真正执行 NN 时读取；稳定流和 10ms 推理限频命中时完全跳过该 lookup。 */
-        struct model_weights *w = bpf_map_lookup_elem(&weight_map, &zero);
-        if (!w) return TC_ACT_OK;
-        output = run_neural_inference(input, w);
-        ctx->cached_prob = output;
-        ctx->last_inference_ts = now;
-        update_stat(STAT_PREDICTED);
+        /*
+         * selector 与权重槽都使用 bpf_spin_lock 取得一致快照。
+         * 锁区只执行普通 load/store；神经网络的 bpf_loop 在解锁后运行。
+         */
+        struct locked_model_state *model_state =
+            bpf_map_lookup_elem(&model_state_map, &zero);
+        if (!model_state) return TC_ACT_OK;
+
+        u32 weight_slot;
+        u32 expected_generation;
+        bpf_spin_lock(&model_state->lock);
+        weight_slot = model_state->active_slot;
+        expected_generation = model_state->generation;
+        bpf_spin_unlock(&model_state->lock);
+
+        if (weight_slot >= MODEL_WEIGHT_SLOTS)
+            return TC_ACT_OK;
+
+        struct locked_model_slot *slot =
+            bpf_map_lookup_elem(&weight_map, &weight_slot);
+        struct model_weights *snapshot =
+            bpf_map_lookup_elem(&model_snapshot_map, &zero);
+        if (!slot || !snapshot) return TC_ACT_OK;
+
+        u32 slot_generation;
+        bpf_spin_lock(&slot->lock);
+        slot_generation = slot->generation;
+        if (slot_generation == expected_generation) {
+            __builtin_memcpy(snapshot, &slot->weights, sizeof(*snapshot));
+        }
+        bpf_spin_unlock(&slot->lock);
+
+        if (slot_generation != expected_generation) {
+            output = ctx->cached_prob;
+        } else {
+            output = run_neural_inference(input, snapshot);
+            ctx->cached_prob = output;
+            ctx->last_inference_ts = now;
+            update_stat(STAT_PREDICTED);
+        }
     } else {
         output = ctx->cached_prob;
     }

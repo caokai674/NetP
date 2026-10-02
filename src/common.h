@@ -491,6 +491,28 @@ struct model_weights {
     short b2[OUTPUT_DIM];              /* 输出层偏置 [1] */
 };
 
+/*
+ * 模型发布 ABI
+ *
+ * eBPF 侧的实际 map value 在首字段使用 struct bpf_spin_lock。
+ * 用户态不能直接写该锁字段，因此共享头文件保留同尺寸的 lock_word 占位；
+ * ModelPublisher 通过 BPF_F_LOCK 更新其余字段。core.bpf.c 使用静态断言校验
+ * wire 结构与 BPF 锁结构的大小和关键字段偏移一致。
+ */
+#define MODEL_WEIGHT_SLOTS 2
+
+struct model_slot_wire {
+    unsigned int lock_word;
+    unsigned int generation;
+    struct model_weights weights;
+};
+
+struct model_publish_state_wire {
+    unsigned int lock_word;
+    unsigned int active_slot;
+    unsigned int generation;
+};
+
 /* --------------------------------------------------------------------------
  * 第十四部分：训练样本结构
  *
