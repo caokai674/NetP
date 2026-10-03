@@ -79,6 +79,7 @@
 #include <fstream>         /* 文件流，提供 ofstream 用于 CSV 输出 */
 #include <cmath>           /* 数学函数，提供 abs, min, max 等 */
 #include <net/if.h>        /* 网卡接口，提供 if_nametoindex() */
+#include <filesystem>      /* 实验日志目录创建 */
 
 /* --------------------------------------------------------------------------
  * libbpf 库头文件
@@ -141,7 +142,15 @@ static int stats_map_fd = -1;         /* 统计 Map，用于读取内核统计�
 
 /* 训练状态 */
 static std::atomic<int> train_count{0}; /* 累计训练样本计数器（训练线程写，主线程读）*/
+static std::atomic<uint64_t> model_publish_attempts{0}; /* 权重发布尝试次数 */
+static std::atomic<uint64_t> model_publish_count{0}; /* 成功发布次数 */
 static std::atomic<uint64_t> model_publish_failures{0}; /* 权重双缓冲发布失败次数 */
+
+/* 验证实验开关。默认值保持线上运行行为不变。 */
+static bool g_ai_enabled = true;
+static bool g_online_training_enabled = true;
+static int g_publish_interval = 50;
+static std::string g_log_dir = "./logs";
 
 /* 热身模式相关变量 */
 static std::atomic<bool> warmup_mode{true}; /* 是否处于热身模式（训练线程可切换）*/
@@ -1057,6 +1066,11 @@ static void robust_normalize(float* input) {
  * -------------------------------------------------------------------------- */
 static int process_train_sample(const struct train_sample *s) {
 
+    /* Mechanical-only 模式仍保留内核快速路径，但关闭用户态训练和发布。 */
+    if (!g_online_training_enabled) {
+        return 0;
+    }
+
     /*
      * 快速路径样本的特殊处理
      *
@@ -1307,7 +1321,7 @@ static int process_train_sample(const struct train_sample *s) {
     /* 步骤4: 定期更新内核权重 */
     const int current_train_count = train_count.load(std::memory_order_relaxed);
     const bool in_warmup = warmup_mode.load(std::memory_order_acquire);
-    int update_interval = in_warmup ? warmup_update_interval : 50;
+    int update_interval = in_warmup ? warmup_update_interval : g_publish_interval;
 
     if (current_train_count > 0 &&
         current_train_count % update_interval == 0 &&
@@ -1315,6 +1329,7 @@ static int process_train_sample(const struct train_sample *s) {
         struct model_weights w_kernel;
         nn_engine->export_weights(&w_kernel);
 
+        model_publish_attempts.fetch_add(1, std::memory_order_relaxed);
         if (!g_model_publisher->publish(w_kernel)) {
             const uint64_t failures =
                 model_publish_failures.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1323,6 +1338,8 @@ static int process_train_sample(const struct train_sample *s) {
                 std::cerr << "[ModelPublisher] publish failed, count="
                           << failures << std::endl;
             }
+        } else {
+            model_publish_count.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -1555,6 +1572,25 @@ int main(int argc, char *argv[]) {
             output_mode = Dashboard::OutputMode::DEBUG;
         } else if (strcmp(argv[i], "--experiment") == 0) {
             output_mode = Dashboard::OutputMode::EXPERIMENT;
+        } else if (strcmp(argv[i], "--ai-disabled") == 0) {
+            /* 仅运行机械门控与动作路径，不触发内核推理。 */
+            g_ai_enabled = false;
+            g_online_training_enabled = false;
+        } else if (strcmp(argv[i], "--no-training") == 0) {
+            /* 保留 AI 推理，仅关闭用户态在线训练和模型发布。 */
+            g_online_training_enabled = false;
+        } else if (strcmp(argv[i], "--publish-interval") == 0) {
+            if (i + 1 >= argc) {
+                std::cerr << "--publish-interval requires a value" << std::endl;
+                return 2;
+            }
+            g_publish_interval = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--log-dir") == 0) {
+            if (i + 1 >= argc) {
+                std::cerr << "--log-dir requires a path" << std::endl;
+                return 2;
+            }
+            g_log_dir = argv[++i];
         } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--silent") == 0) {
             output_mode = Dashboard::OutputMode::SILENT;
         } else if (strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--minimal") == 0) {
@@ -1570,7 +1606,11 @@ int main(int argc, char *argv[]) {
                       << "  (default)       Standard mode (optimized dashboard)\n"
                       << "  -d, --detailed  Detailed mode (standard + performance)\n"
                       << "  --debug         Debug mode (detailed + confusion matrix)\n"
-                      << "  --experiment    Experiment mode (core metrics + trends)\n";
+                      << "  --experiment    Experiment mode (core metrics + trends)\n"
+                      << "  --ai-disabled   Disable kernel AI inference (mechanical-only)\n"
+                      << "  --no-training   Disable online training and model publication\n"
+                      << "  --publish-interval N  Publish weights every N samples\n"
+                      << "  --log-dir PATH  Write the per-second CSV under PATH\n";
             return 0;
         } else {
             ifname = argv[i];
@@ -1579,6 +1619,15 @@ int main(int argc, char *argv[]) {
 
     strncpy(g_ifname, ifname, sizeof(g_ifname) - 1);
     g_ifname[sizeof(g_ifname) - 1] = '\0';
+
+    if (g_publish_interval <= 0) {
+        std::cerr << "--publish-interval must be greater than zero" << std::endl;
+        return 2;
+    }
+    if (g_log_dir.empty()) {
+        std::cerr << "--log-dir must not be empty" << std::endl;
+        return 2;
+    }
 
     atexit(atexit_handler);
 
@@ -1669,7 +1718,7 @@ int main(int argc, char *argv[]) {
     struct control_policy policy = {
         .action_mode = ACTION_QOS_VIP,
         .threshold_high = 60,
-        .enable_ai = 1,
+        .enable_ai = g_ai_enabled ? 1 : 0,
         .sample_rate = WARMUP_SAMPLE_RATE,
         .stats_level = stats_level
     };
@@ -1833,26 +1882,37 @@ int main(int argc, char *argv[]) {
 
     /* 创建 CSV 日志文件 */
     {
-        system("mkdir -p ./logs");
+        std::error_code log_dir_error;
+        std::filesystem::create_directories(g_log_dir, log_dir_error);
+        if (log_dir_error) {
+            std::cerr << "[CSV] Failed to create log directory " << g_log_dir
+                      << ": " << log_dir_error.message() << std::endl;
+        }
         time_t now = time(nullptr);
         struct tm* t = localtime(&now);
-        char filename[256];
+        char filename[64];
         snprintf(filename, sizeof(filename),
-                 "./logs/netpredictor_%04d%02d%02d_%02d%02d%02d.csv",
+                 "netpredictor_%04d%02d%02d_%02d%02d%02d.csv",
                  t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
                  t->tm_hour, t->tm_min, t->tm_sec);
+        const std::filesystem::path csv_path =
+            std::filesystem::path(g_log_dir) / filename;
 
-        g_csv_file.open(filename, std::ios::out);
+        g_csv_file.open(csv_path, std::ios::out);
         if (g_csv_file.is_open()) {
             g_csv_file << "timestamp,total_packets,tcp_flows,udp_flows,"
                        << "predicted,high_risk,qos_applied,real_loss,clones_sent,clones_blocked,"
                        << "rtt_avg_ms,throughput_avg_mbps,"
                        << "train_count,train_rate_tps,"
+                       << "inference_count,inference_trigger_rate_pct,"
+                       << "publish_attempts,publish_failures,publishes,publish_rate_per_s,"
+                       << "active_slot,generation,"
                        << "fast_path_pct,gating_fast,gating_slow,"
-                       << "tp,fp,tn,fn,precision_pct,recall_pct,f1_pct\n";
-            std::cout << "[CSV] Logging to " << filename << std::endl;
+                       << "tp,fp,tn,fn,precision_pct,recall_pct,f1_pct,"
+                       << "ai_enabled,online_training_enabled\n";
+            std::cout << "[CSV] Logging to " << csv_path << std::endl;
         } else {
-            std::cerr << "[CSV] Failed to open " << filename << std::endl;
+            std::cerr << "[CSV] Failed to open " << csv_path << std::endl;
         }
     }
 
@@ -1990,15 +2050,37 @@ int main(int argc, char *argv[]) {
                 int train_rate = current_train_count - last_train;
                 last_train = current_train_count;
 
+                const uint64_t publish_attempts =
+                    model_publish_attempts.load(std::memory_order_relaxed);
+                const uint64_t publish_failures =
+                    model_publish_failures.load(std::memory_order_relaxed);
+                const uint64_t publishes =
+                    model_publish_count.load(std::memory_order_relaxed);
+                static uint64_t last_publishes = 0;
+                const uint64_t publish_rate = publishes - last_publishes;
+                last_publishes = publishes;
+                const float inference_trigger_pct =
+                    packets > 0 ? predicted * 100.0f / packets : 0.0f;
+                const uint32_t active_slot = g_model_publisher
+                    ? g_model_publisher->active_slot() : 0;
+                const uint32_t generation = g_model_publisher
+                    ? g_model_publisher->generation() : 0;
+
                 /* 写入 CSV 行 */
                 g_csv_file << now_ns / 1000000000 << ","
                            << packets << "," << tcp_flows << "," << udp_flows << ","
                            << predicted << "," << high_risk << "," << qos << "," << loss << "," << clones << "," << blocked << ","
                            << rtt_ms << "," << tp_mbps << ","
                            << current_train_count << "," << train_rate << ","
+                           << predicted << "," << inference_trigger_pct << ","
+                           << publish_attempts << "," << publish_failures << ","
+                           << publishes << "," << publish_rate << ","
+                           << active_slot << "," << generation << ","
                            << fast_pct << "," << gating_f << "," << gating_s << ","
                            << tp_val << "," << fp_val << "," << tn_val << "," << fn_val << ","
-                           << prec << "," << recall << "," << f1 << "\n";
+                           << prec << "," << recall << "," << f1 << ","
+                           << (g_ai_enabled ? 1 : 0) << ","
+                           << (g_online_training_enabled ? 1 : 0) << "\n";
 
                 /* 每 10 秒 flush 一次，减少 I/O 阻塞 */
                 static int csv_counter = 0;

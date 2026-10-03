@@ -1,5 +1,26 @@
 # NetP Git-ref 性能 A/B 测试
 
+## v2 三配置 dataplane 验证
+
+要回答 NetP v2 的实际成本和 AI 增量收益，使用 `tools/netp_v2_benchmark.py` 在同一台 Linux 主机上运行 Baseline、Mechanical-only、Full NetP 三组配置。每组默认 5 次，逐 run 保存 JSON、CSV、perf、iperf3 和 RTT 原始数据：
+
+```bash
+sudo python3 tools/netp_v2_benchmark.py \
+  --interface eth0 --target 192.0.2.10 \
+  --weights ./known-good-weights.bin \
+  --affinity 2-5 --duration 30 --warmup 8 --runs 5 --parallel 4 \
+  --save-dir ./logs/netp_v2_$(date +%Y%m%d_%H%M%S)
+```
+
+Baseline 不启动 NetP；Mechanical-only 以 `--ai-disabled --no-training` 启动；Full NetP 启用 AI、AdaptiveGating 和在线训练。固定快照会在每个 NetP run 前恢复，避免前一轮在线学习污染后一轮。完整填写规则见 `report/netp_v2_benchmark.md`。
+
+没有 kernel BTF、PMU 或 CAP_NET_ADMIN 时，可先运行高真合成模拟器检查控制逻辑和原始数据管线。模拟报告见 `report/netp_v2_simulation.md`；其工作量单位不能当作硬件 cycles。
+
+```bash
+python3 tools/netp_v2_high_fidelity_sim.py --scenario burst --duration 30 --runs 5 \
+  --save-dir logs/netp_v2_sim_burst
+```
+
 用于比较两个 NetP Git revision 在**相同初始模型快照**下的端到端运行性能。现有 `scripts/netsim_ab_test.sh` 比较“无 NetP / 有 NetP”的功能效果；本工具比较“旧版 NetP / 新版 NetP”的 CPU、PPS、吞吐和延迟成本，并保留在线学习作为被测系统负载的一部分。
 
 ## 前置条件

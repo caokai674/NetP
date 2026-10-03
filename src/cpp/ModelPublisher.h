@@ -3,6 +3,7 @@
 #include "../common.h"
 
 #include <bpf/bpf.h>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 
@@ -70,8 +71,10 @@ public:
             return false;
         }
 
-        const std::uint32_t next_slot = active_slot_ ^ 1u;
-        const std::uint32_t next_generation = generation_ + 1u;
+        const std::uint32_t next_slot =
+            active_slot_.load(std::memory_order_relaxed) ^ 1u;
+        const std::uint32_t next_generation =
+            generation_.load(std::memory_order_relaxed) + 1u;
 
         struct model_slot_wire slot_value = {};
         slot_value.generation = next_generation;
@@ -96,8 +99,12 @@ public:
     }
 
     bool initialized() const { return initialized_; }
-    std::uint32_t active_slot() const { return active_slot_; }
-    std::uint32_t generation() const { return generation_; }
+    std::uint32_t active_slot() const {
+        return active_slot_.load(std::memory_order_acquire);
+    }
+    std::uint32_t generation() const {
+        return generation_.load(std::memory_order_acquire);
+    }
 
 private:
     bool valid() const {
@@ -108,7 +115,7 @@ private:
     int weight_map_fd_ = -1;
     int model_state_map_fd_ = -1;
     UpdateFn update_fn_ = nullptr;
-    std::uint32_t active_slot_ = 0;
-    std::uint32_t generation_ = 0;
+    std::atomic<std::uint32_t> active_slot_{0};
+    std::atomic<std::uint32_t> generation_{0};
     bool initialized_ = false;
 };
